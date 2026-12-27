@@ -751,16 +751,24 @@ pub async fn spawn_proxy_server(config: Config) -> Result<RunningServer> {
 
 pub async fn run_proxy_server(config: Config, headless: bool) -> Result<()> {
     let cache_mode = config.cache.mode;
-    let server = spawn_proxy_server(config).await?;
-    tracing::info!(
-        addr = %server.addr,
-        cache_mode = %cache_mode,
-        headless,
-        "llmtap proxy listening"
-    );
-    tokio::signal::ctrl_c().await?;
-    tracing::info!("llmtap proxy shutting down");
-    server.shutdown().await
+    let (server, state) = spawn_proxy_server_with_state(config).await?;
+    let bind_addr = server.addr;
+
+    if headless {
+        tracing::info!(
+            addr = %bind_addr,
+            cache_mode = %cache_mode,
+            headless = true,
+            "llmtap proxy listening"
+        );
+        tokio::signal::ctrl_c().await?;
+        tracing::info!("llmtap proxy shutting down");
+        server.shutdown().await
+    } else {
+        let tui_result = crate::tui::run_tui(state, bind_addr).await;
+        let shutdown_result = server.shutdown().await;
+        tui_result.and(shutdown_result)
+    }
 }
 
 struct CacheWriteSpec {

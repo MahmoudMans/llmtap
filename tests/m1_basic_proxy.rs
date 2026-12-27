@@ -269,3 +269,133 @@ fn cli_help_lists_all_subcommands_and_rejects_non_loopback() {
         .failure()
         .stderr(predicate::str::contains("--allow-lan"));
 }
+
+#[tokio::test]
+async fn cli_serve_headless_emits_structured_jsonl_to_stdout() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command as StdCommand, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-jsonl".to_string(),
+        ttft_ms: 5,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve proxy port");
+    let proxy_port = proxy_listener.local_addr().expect("addr").port();
+    drop(proxy_listener);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("headless.db");
+    let cfg_path = tmp.path().join("llmtap.toml");
+    let cfg_toml = format!(
+        r#"[server]
+bind = "127.0.0.1:{proxy_port}"
+
+[cache]
+mode = "deterministic"
+db_path = "{}"
+
+[[backends]]
+name = "mock"
+base_url = "{}"
+health_path = "/health"
+timeout_ms = 5000
+"#,
+        db_path.display(),
+        mock.base_url()
+    );
+    std::fs::write(&cfg_path, cfg_toml).expect("write config");
+
+    let bin = env!("CARGO_BIN_EXE_llmtap");
+    let mut child = StdCommand::new(bin)
+        .args([
+            "serve",
+            "--headless",
+            "--config",
+            cfg_path.to_str().expect("utf8 path"),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn llmtap serve --headless");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let reader_thread = std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(std::result::Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let health_url = format!("http://127.0.0.1:{proxy_port}/healthz");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(resp) = client.get(&health_url).send().await {
+            if resp.status() == 200 {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "headless proxy did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let chat_resp = client
+        .post(format!("http://127.0.0.1:{proxy_port}/v1/chat/completions"))
+        .json(&json!({
+            "model": "mock-jsonl",
+            "messages": [{"role": "user", "content": "jsonl test"}]
+        }))
+        .send()
+        .await
+        .expect("chat succeeds");
+    assert_eq!(chat_resp.status(), 200);
+    let _ = chat_resp.text().await;
+
+    let mut saw_listening = false;
+    let mut saw_trace = false;
+    let collect_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(saw_listening && saw_trace) {
+        let remaining = collect_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for headless JSONL events (listening={saw_listening}, trace={saw_trace})");
+        if let Ok(Some(line)) = tokio::time::timeout(remaining, line_rx.recv()).await {
+            let parsed: Value = serde_json::from_str(&line).unwrap_or_else(|err| {
+                panic!("stdout line is not valid JSONL: {err} | line={line}")
+            });
+            assert!(parsed.get("ts").and_then(Value::as_str).is_some());
+            assert!(parsed.get("level").and_then(Value::as_str).is_some());
+            match parsed.get("message").and_then(Value::as_str) {
+                Some("llmtap proxy listening") => {
+                    assert_eq!(parsed["headless"], Value::Bool(true));
+                    saw_listening = true;
+                }
+                Some("trace completed") => {
+                    assert_eq!(parsed["model"], Value::String("mock-jsonl".to_string()));
+                    assert_eq!(parsed["backend"], Value::String("mock".to_string()));
+                    assert_eq!(parsed["status"], Value::from(200));
+                    saw_trace = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader_thread.join();
+    mock.shutdown().await.expect("mock shutdown");
+}

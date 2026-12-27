@@ -1,33 +1,147 @@
+use std::io::Write;
 use std::path::PathBuf;
 
+use chrono::Utc;
 use clap::Parser;
 use llmtap::cli::{CacheCommand, Cli, Commands};
 use llmtap::config::DEFAULT_DB_PATH;
-use llmtap::{run_mock_server, run_proxy_server, Config, LlmtapError, Result, Storage};
-use tracing_subscriber::EnvFilter;
+use llmtap::{
+    install_terminal_panic_hook, restore_terminal, run_mock_server, run_proxy_server, Config,
+    LlmtapError, Result, Storage,
+};
+use serde_json::{Map, Value};
+use tracing::field::{Field, Visit};
+use tracing::{Event, Subscriber};
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
 
-fn install_panic_hook() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = crossterm::terminal::disable_raw_mode();
-        default_hook(info);
-    }));
+struct JsonFieldVisitor {
+    fields: Map<String, Value>,
 }
 
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+impl JsonFieldVisitor {
+    fn new() -> Self {
+        Self { fields: Map::new() }
+    }
+}
+
+impl Visit for JsonFieldVisitor {
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        let v = serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or(Value::Null);
+        self.fields.insert(field.name().to_string(), v);
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.fields
+            .insert(field.name().to_string(), Value::from(value));
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.fields
+            .insert(field.name().to_string(), Value::from(value));
+    }
+
+    fn record_i128(&mut self, field: &Field, value: i128) {
+        self.fields
+            .insert(field.name().to_string(), Value::String(value.to_string()));
+    }
+
+    fn record_u128(&mut self, field: &Field, value: u128) {
+        self.fields
+            .insert(field.name().to_string(), Value::String(value.to_string()));
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.fields
+            .insert(field.name().to_string(), Value::Bool(value));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.fields
+            .insert(field.name().to_string(), Value::String(value.to_string()));
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.fields
+            .insert(field.name().to_string(), Value::String(value.to_string()));
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.fields.insert(
+            field.name().to_string(),
+            Value::String(format!("{value:?}")),
+        );
+    }
+}
+
+struct JsonlStdoutLayer;
+
+impl<S: Subscriber> Layer<S> for JsonlStdoutLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let meta = event.metadata();
+        let mut visitor = JsonFieldVisitor::new();
+        event.record(&mut visitor);
+
+        let mut obj = Map::new();
+        obj.insert("ts".to_string(), Value::String(Utc::now().to_rfc3339()));
+        obj.insert(
+            "level".to_string(),
+            Value::String(meta.level().as_str().to_string()),
+        );
+        obj.insert(
+            "target".to_string(),
+            Value::String(meta.target().to_string()),
+        );
+        for (k, v) in visitor.fields {
+            obj.insert(k, v);
+        }
+
+        if let Ok(mut line) = serde_json::to_string(&Value::Object(obj)) {
+            line.push('\n');
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            let _ = lock.write_all(line.as_bytes());
+            let _ = lock.flush();
+        }
+    }
+}
+
+fn default_env_filter() -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
+fn init_headless_jsonl_tracing() {
+    let _ = tracing_subscriber::registry()
+        .with(default_env_filter())
+        .with(JsonlStdoutLayer)
+        .try_init();
+}
+
+fn init_stderr_tracing() {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(default_env_filter())
         .with_writer(std::io::stderr)
         .try_init();
 }
 
 #[tokio::main]
 async fn main() {
-    install_panic_hook();
-    init_tracing();
+    install_terminal_panic_hook();
+    let cli = Cli::parse();
 
-    if let Err(err) = run().await {
+    // TUI mode (`llmtap serve` without `--headless`) intentionally installs no stdout/stderr
+    // tracing subscriber so log lines never corrupt the alternate-screen ratatui display.
+    match &cli.command {
+        Commands::Serve(args) if !args.headless => {}
+        Commands::Serve(_) => init_headless_jsonl_tracing(),
+        _ => init_stderr_tracing(),
+    }
+
+    if let Err(err) = run(cli).await {
+        restore_terminal();
         eprintln!("error: {err}");
         std::process::exit(1);
     }
@@ -41,9 +155,7 @@ fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
     })
 }
 
-async fn run() -> Result<()> {
-    let cli = Cli::parse();
-
+async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Serve(args) => {
             let mut config = Config::load(args.config.as_deref())?;
