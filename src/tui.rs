@@ -1,27 +1,99 @@
 use std::collections::{HashSet, VecDeque};
+use std::io::Write;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
-use chrono::DateTime;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use chrono::{DateTime, Utc};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
+use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Sparkline, Wrap};
-use ratatui::Frame;
-use serde_json::Value;
+use ratatui::widgets::{
+    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Sparkline, Wrap,
+};
+use ratatui::{Frame, Terminal};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc};
 
-use crate::config::CacheMode;
+use crate::cli::ExportFormat;
+use crate::config::{BackendConfig, CacheMode, RouteConfig};
+use crate::error::{LlmtapError, Result};
 use crate::metrics::MetricsTracker;
-use crate::proxy::CompletedTrace;
+use crate::proxy::{CompletedTrace, ProxyState};
 use crate::router::{BackendHealth, HealthStatus};
 use crate::sse::AssembledToolCall;
+use crate::storage::TraceQuery;
 
 /// Maximum number of traces retained in the TUI scrolling list.
 pub const MAX_TUI_TRACES: usize = 500;
 
 /// Duration a footer status toast remains visible before auto-clearing.
 const STATUS_TOAST_TTL: Duration = Duration::from_secs(5);
+
+/// Maximum number of recent traces preloaded from SQLite when launching the TUI.
+const PRELOAD_TRACE_LIMIT: usize = 200;
+
+static TUI_TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK_INSTALLED: Once = Once::new();
+
+/// Restores raw mode, alternate screen, and cursor visibility if the TUI terminal is active.
+///
+/// Safe to invoke repeatedly from normal shutdown, error paths, or the panic hook.
+pub fn restore_terminal() {
+    if TUI_TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let mut stdout = std::io::stdout();
+        let _ = crossterm::execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+        let _ = stdout.flush();
+    }
+}
+
+/// Installs an idempotent process panic hook that restores terminal state before delegating to
+/// the previous panic hook.
+pub fn install_terminal_panic_hook() {
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            default_hook(info);
+        }));
+    });
+}
+
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        TUI_TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        if let Err(err) = crossterm::terminal::enable_raw_mode() {
+            restore_terminal();
+            return Err(LlmtapError::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to initialize TUI terminal (pass --headless for non-interactive mode): {err}"
+                ),
+            )));
+        }
+        let mut stdout = std::io::stdout();
+        if let Err(err) = crossterm::execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)
+        {
+            restore_terminal();
+            return Err(LlmtapError::Io(err));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
 
 /// Active tab inside the right-hand inspector detail pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -85,6 +157,53 @@ pub enum InputMode {
     Normal,
     Search,
 }
+
+/// Side-effect requested by [`TuiApp::handle_key_event`] for execution by the async TUI runner.
+#[derive(Debug, Clone)]
+pub enum TuiAction {
+    CycleCacheMode(CacheMode),
+    Replay {
+        trace: Box<CompletedTrace>,
+        backend: String,
+        model: String,
+    },
+    Export {
+        trace: Box<CompletedTrace>,
+        format: ExportFormat,
+    },
+    Quit,
+}
+
+/// Candidate replay target displayed inside the `[r]` replay picker modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayOption {
+    pub label: String,
+    pub backend: String,
+    pub model: String,
+    pub is_same: bool,
+}
+
+/// Active interactive modal overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveModal {
+    ReplayPicker {
+        trace_id: String,
+        options: Vec<ReplayOption>,
+        selected: usize,
+        editing_model: bool,
+        custom_model: String,
+    },
+    ExportPicker {
+        trace_id: String,
+        selected: usize,
+    },
+}
+
+const EXPORT_OPTIONS: [(ExportFormat, &str); 3] = [
+    (ExportFormat::Curl, "[1] cURL command (.sh)"),
+    (ExportFormat::Json, "[2] Raw JSON (.json)"),
+    (ExportFormat::Md, "[3] Markdown (.md)"),
+];
 
 /// Transient footer status notification.
 #[derive(Debug, Clone)]
@@ -227,11 +346,14 @@ pub struct TuiApp {
     bind_addr: String,
     cache_mode: CacheMode,
     backends: Vec<BackendHealth>,
+    available_backends: Vec<BackendConfig>,
+    available_routes: Vec<RouteConfig>,
     traces: VecDeque<TraceEntry>,
     seen_ids: HashSet<String>,
     metrics: MetricsTracker,
     active_tab: DetailTab,
     input_mode: InputMode,
+    modal: Option<ActiveModal>,
     search_query: String,
     selected_filtered_idx: usize,
     selected_trace_id: Option<String>,
@@ -250,11 +372,14 @@ impl TuiApp {
             bind_addr: bind_addr.into(),
             cache_mode,
             backends,
+            available_backends: Vec::new(),
+            available_routes: Vec::new(),
             traces: VecDeque::with_capacity(MAX_TUI_TRACES),
             seen_ids: HashSet::new(),
             metrics: MetricsTracker::new(),
             active_tab: DetailTab::Conversation,
             input_mode: InputMode::Normal,
+            modal: None,
             search_query: String::new(),
             selected_filtered_idx: 0,
             selected_trace_id: None,
@@ -262,6 +387,15 @@ impl TuiApp {
             toast: None,
             should_quit: false,
         }
+    }
+
+    pub fn set_routing_catalog(&mut self, backends: Vec<BackendConfig>, routes: Vec<RouteConfig>) {
+        self.available_backends = backends;
+        self.available_routes = routes;
+    }
+
+    pub fn active_modal(&self) -> Option<&ActiveModal> {
+        self.modal.as_ref()
     }
 
     pub fn with_bind_socket(
@@ -500,17 +634,334 @@ impl TuiApp {
         self.detail_scroll = self.detail_scroll.saturating_sub(lines);
     }
 
-    /// Processes a single keyboard event for navigation, tabs, and live fuzzy search.
-    pub fn handle_key_event(&mut self, key: KeyEvent) {
+    /// Processes a single keyboard event and returns an optional [`TuiAction`] for the runner.
+    pub fn handle_key_event(&mut self, key: KeyEvent) -> Option<TuiAction> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
             self.should_quit = true;
-            return;
+            return Some(TuiAction::Quit);
+        }
+
+        if self.modal.is_some() {
+            return self.handle_modal_key(key);
         }
 
         match self.input_mode {
-            InputMode::Search => self.handle_search_key(key),
+            InputMode::Search => {
+                self.handle_search_key(key);
+                None
+            }
             InputMode::Normal => self.handle_normal_key(key),
         }
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
+        let modal = self.modal.take()?;
+        match modal {
+            ActiveModal::ReplayPicker {
+                trace_id,
+                options,
+                mut selected,
+                mut editing_model,
+                mut custom_model,
+            } => {
+                if editing_model {
+                    match key.code {
+                        KeyCode::Esc => {
+                            editing_model = false;
+                            self.modal = Some(ActiveModal::ReplayPicker {
+                                trace_id,
+                                options,
+                                selected,
+                                editing_model,
+                                custom_model,
+                            });
+                            return None;
+                        }
+                        KeyCode::Tab => {
+                            editing_model = false;
+                            self.modal = Some(ActiveModal::ReplayPicker {
+                                trace_id,
+                                options,
+                                selected,
+                                editing_model,
+                                custom_model,
+                            });
+                            return None;
+                        }
+                        KeyCode::Backspace => {
+                            custom_model.pop();
+                            self.modal = Some(ActiveModal::ReplayPicker {
+                                trace_id,
+                                options,
+                                selected,
+                                editing_model,
+                                custom_model,
+                            });
+                            return None;
+                        }
+                        KeyCode::Enter => {
+                            return self.confirm_replay_selection(
+                                &trace_id,
+                                &options,
+                                selected,
+                                Some(&custom_model),
+                            );
+                        }
+                        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            custom_model.push(c);
+                            self.modal = Some(ActiveModal::ReplayPicker {
+                                trace_id,
+                                options,
+                                selected,
+                                editing_model,
+                                custom_model,
+                            });
+                            return None;
+                        }
+                        _ => {
+                            self.modal = Some(ActiveModal::ReplayPicker {
+                                trace_id,
+                                options,
+                                selected,
+                                editing_model,
+                                custom_model,
+                            });
+                            return None;
+                        }
+                    }
+                }
+
+                match key.code {
+                    KeyCode::Esc => None,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !options.is_empty() {
+                            selected = (selected + 1).min(options.len() - 1);
+                            custom_model = options[selected].model.clone();
+                        }
+                        self.modal = Some(ActiveModal::ReplayPicker {
+                            trace_id,
+                            options,
+                            selected,
+                            editing_model,
+                            custom_model,
+                        });
+                        None
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected = selected.saturating_sub(1);
+                        if let Some(opt) = options.get(selected) {
+                            custom_model = opt.model.clone();
+                        }
+                        self.modal = Some(ActiveModal::ReplayPicker {
+                            trace_id,
+                            options,
+                            selected,
+                            editing_model,
+                            custom_model,
+                        });
+                        None
+                    }
+                    KeyCode::Char('m') | KeyCode::Tab => {
+                        editing_model = true;
+                        self.modal = Some(ActiveModal::ReplayPicker {
+                            trace_id,
+                            options,
+                            selected,
+                            editing_model,
+                            custom_model,
+                        });
+                        None
+                    }
+                    KeyCode::Enter => {
+                        self.confirm_replay_selection(&trace_id, &options, selected, None)
+                    }
+                    _ => {
+                        self.modal = Some(ActiveModal::ReplayPicker {
+                            trace_id,
+                            options,
+                            selected,
+                            editing_model,
+                            custom_model,
+                        });
+                        None
+                    }
+                }
+            }
+            ActiveModal::ExportPicker {
+                trace_id,
+                mut selected,
+            } => match key.code {
+                KeyCode::Esc => None,
+                KeyCode::Char('1') => self.confirm_export_selection(&trace_id, ExportFormat::Curl),
+                KeyCode::Char('2') => self.confirm_export_selection(&trace_id, ExportFormat::Json),
+                KeyCode::Char('3') => self.confirm_export_selection(&trace_id, ExportFormat::Md),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    selected = (selected + 1).min(EXPORT_OPTIONS.len() - 1);
+                    self.modal = Some(ActiveModal::ExportPicker { trace_id, selected });
+                    None
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    selected = selected.saturating_sub(1);
+                    self.modal = Some(ActiveModal::ExportPicker { trace_id, selected });
+                    None
+                }
+                KeyCode::Enter => {
+                    let format = EXPORT_OPTIONS
+                        .get(selected)
+                        .map(|(fmt, _)| *fmt)
+                        .unwrap_or(ExportFormat::Curl);
+                    self.confirm_export_selection(&trace_id, format)
+                }
+                _ => {
+                    self.modal = Some(ActiveModal::ExportPicker { trace_id, selected });
+                    None
+                }
+            },
+        }
+    }
+
+    fn confirm_replay_selection(
+        &mut self,
+        trace_id: &str,
+        options: &[ReplayOption],
+        selected: usize,
+        model_override: Option<&str>,
+    ) -> Option<TuiAction> {
+        let opt = options.get(selected)?;
+        let trace = self.find_trace_by_id(trace_id).cloned()?;
+        let model = model_override
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&opt.model)
+            .to_string();
+        let backend = opt.backend.clone();
+        self.set_toast(format!("Replaying against {backend}/{model}..."), false);
+        Some(TuiAction::Replay {
+            trace: Box::new(trace),
+            backend,
+            model,
+        })
+    }
+
+    fn confirm_export_selection(
+        &mut self,
+        trace_id: &str,
+        format: ExportFormat,
+    ) -> Option<TuiAction> {
+        let trace = self.find_trace_by_id(trace_id).cloned()?;
+        let fmt_label = match format {
+            ExportFormat::Curl => "curl",
+            ExportFormat::Json => "json",
+            ExportFormat::Md => "md",
+        };
+        self.set_toast(
+            format!("Exporting trace {} ({fmt_label})...", trace.id),
+            false,
+        );
+        Some(TuiAction::Export {
+            trace: Box::new(trace),
+            format,
+        })
+    }
+
+    fn find_trace_by_id(&self, trace_id: &str) -> Option<&CompletedTrace> {
+        self.traces
+            .iter()
+            .find(|entry| entry.trace.id == trace_id)
+            .map(|entry| &entry.trace)
+    }
+
+    fn open_replay_picker(&mut self) {
+        let Some(trace) = self.selected_trace().cloned() else {
+            self.set_toast("No trace selected to replay", true);
+            return;
+        };
+
+        let mut options = Vec::new();
+        let mut seen = HashSet::new();
+
+        // Option 0: exact same backend & model.
+        seen.insert((trace.backend.clone(), trace.model.clone()));
+        options.push(ReplayOption {
+            label: format!("Same target: {} / {}", trace.backend, trace.model),
+            backend: trace.backend.clone(),
+            model: trace.model.clone(),
+            is_same: true,
+        });
+
+        // Configured route targets.
+        for route in &self.available_routes {
+            let mut targets = Vec::new();
+            if let Some(ref p) = route.primary {
+                targets.push((format!("Route '{}'", route.alias), p));
+            }
+            if let Some(ref s) = route.short_target {
+                targets.push((format!("Route '{}' (short)", route.alias), s));
+            }
+            if let Some(ref l) = route.long_target {
+                targets.push((format!("Route '{}' (long)", route.alias), l));
+            }
+            for fb in &route.fallback {
+                targets.push((format!("Route '{}' (fallback)", route.alias), fb));
+            }
+            for (prefix, target) in targets {
+                if seen.insert((target.backend.clone(), target.model.clone())) {
+                    options.push(ReplayOption {
+                        label: format!("{prefix}: {} / {}", target.backend, target.model),
+                        backend: target.backend.clone(),
+                        model: target.model.clone(),
+                        is_same: false,
+                    });
+                }
+            }
+        }
+
+        // All configured backends (with the trace's model so any backend can be picked directly).
+        let backend_names: Vec<String> = if !self.available_backends.is_empty() {
+            self.available_backends
+                .iter()
+                .map(|b| b.name.clone())
+                .collect()
+        } else {
+            self.backends.iter().map(|b| b.name.clone()).collect()
+        };
+
+        for name in backend_names {
+            if seen.insert((name.clone(), trace.model.clone())) {
+                options.push(ReplayOption {
+                    label: format!("Backend '{name}': {name} / {}", trace.model),
+                    backend: name,
+                    model: trace.model.clone(),
+                    is_same: false,
+                });
+            }
+        }
+
+        let initial_model = options
+            .first()
+            .map(|o| o.model.clone())
+            .unwrap_or_else(|| trace.model.clone());
+        self.modal = Some(ActiveModal::ReplayPicker {
+            trace_id: trace.id,
+            options,
+            selected: 0,
+            editing_model: false,
+            custom_model: initial_model,
+        });
+    }
+
+    fn open_export_picker(&mut self) {
+        let Some(trace) = self.selected_trace() else {
+            self.set_toast("No trace selected to export", true);
+            return;
+        };
+        self.modal = Some(ActiveModal::ExportPicker {
+            trace_id: trace.id.clone(),
+            selected: 0,
+        });
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) {
@@ -537,37 +988,100 @@ impl TuiApp {
         }
     }
 
-    fn handle_normal_key(&mut self, key: KeyEvent) {
+    fn handle_normal_key(&mut self, key: KeyEvent) -> Option<TuiAction> {
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
-            KeyCode::Char('1') => self.set_active_tab(DetailTab::Conversation),
-            KeyCode::Char('2') => self.set_active_tab(DetailTab::Tools),
-            KeyCode::Char('3') => self.set_active_tab(DetailTab::Raw),
-            KeyCode::Char('4') => self.set_active_tab(DetailTab::Metrics),
-            KeyCode::Tab => self.set_active_tab(self.active_tab.next()),
-            KeyCode::BackTab => self.set_active_tab(self.active_tab.prev()),
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                Some(TuiAction::Quit)
+            }
+            KeyCode::Char('c') => {
+                let next = self.cache_mode.next();
+                self.cache_mode = next;
+                self.set_toast(format!("Cache mode -> {}", next.as_str()), false);
+                Some(TuiAction::CycleCacheMode(next))
+            }
+            KeyCode::Char('r') => {
+                self.open_replay_picker();
+                None
+            }
+            KeyCode::Char('e') => {
+                self.open_export_picker();
+                None
+            }
+            KeyCode::Char('1') => {
+                self.set_active_tab(DetailTab::Conversation);
+                None
+            }
+            KeyCode::Char('2') => {
+                self.set_active_tab(DetailTab::Tools);
+                None
+            }
+            KeyCode::Char('3') => {
+                self.set_active_tab(DetailTab::Raw);
+                None
+            }
+            KeyCode::Char('4') => {
+                self.set_active_tab(DetailTab::Metrics);
+                None
+            }
+            KeyCode::Tab => {
+                self.set_active_tab(self.active_tab.next());
+                None
+            }
+            KeyCode::BackTab => {
+                self.set_active_tab(self.active_tab.prev());
+                None
+            }
             KeyCode::Char('/') => {
                 self.input_mode = InputMode::Search;
+                None
             }
             KeyCode::Esc if !self.search_query.is_empty() => {
                 self.search_query.clear();
                 self.reconcile_selection();
+                None
             }
-            KeyCode::Down | KeyCode::Char('j') => self.select_next(),
-            KeyCode::Up | KeyCode::Char('k') => self.select_prev(),
-            KeyCode::Home | KeyCode::Char('g') => self.select_first(),
-            KeyCode::End | KeyCode::Char('G') => self.select_last(),
-            KeyCode::Char('J') => self.scroll_detail_down(1),
-            KeyCode::Char('K') => self.scroll_detail_up(1),
-            KeyCode::PageDown => self.scroll_detail_down(10),
-            KeyCode::PageUp => self.scroll_detail_up(10),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.select_next();
+                None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.select_prev();
+                None
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.select_first();
+                None
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.select_last();
+                None
+            }
+            KeyCode::Char('J') => {
+                self.scroll_detail_down(1);
+                None
+            }
+            KeyCode::Char('K') => {
+                self.scroll_detail_up(1);
+                None
+            }
+            KeyCode::PageDown => {
+                self.scroll_detail_down(10);
+                None
+            }
+            KeyCode::PageUp => {
+                self.scroll_detail_up(10);
+                None
+            }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.scroll_detail_down(10);
+                None
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.scroll_detail_up(10);
+                None
             }
-            _ => {}
+            _ => None,
         }
     }
 
@@ -597,6 +1111,162 @@ impl TuiApp {
         self.render_header(frame, chunks[0]);
         self.render_body(frame, chunks[1]);
         self.render_footer(frame, chunks[2]);
+
+        if let Some(ref modal) = self.modal {
+            self.render_modal(frame, area, modal);
+        }
+    }
+
+    fn render_modal(&self, frame: &mut Frame<'_>, area: Rect, modal: &ActiveModal) {
+        if area.width < 12 || area.height < 6 {
+            return;
+        }
+        match modal {
+            ActiveModal::ReplayPicker {
+                trace_id,
+                options,
+                selected,
+                editing_model,
+                custom_model,
+            } => {
+                let desired_height = (options.len() as u16 + 6).clamp(7, 18);
+                let popup = centered_rect(76, desired_height, area);
+                frame.render_widget(Clear, popup);
+
+                let block = Block::default()
+                    .title(Span::styled(
+                        format!(" Replay Trace {} ", truncate_chars(trace_id, 18)),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan));
+                let inner = block.inner(popup);
+                frame.render_widget(block, popup);
+                if inner.width == 0 || inner.height < 3 {
+                    return;
+                }
+
+                let rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Min(1),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                    ])
+                    .split(inner);
+
+                let items: Vec<ListItem<'_>> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, opt)| {
+                        let prefix = if idx == *selected { "> " } else { "  " };
+                        let style = if idx == *selected {
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::White)
+                        };
+                        ListItem::new(Line::from(Span::styled(
+                            format!("{prefix}{}", opt.label),
+                            style,
+                        )))
+                    })
+                    .collect();
+                let list = List::new(items);
+                let mut list_state = ListState::default();
+                if !options.is_empty() {
+                    list_state.select(Some((*selected).min(options.len() - 1)));
+                }
+                frame.render_stateful_widget(list, rows[0], &mut list_state);
+
+                let model_line = if *editing_model {
+                    Line::from(vec![
+                        Span::styled(
+                            "Model override: ",
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{custom_model}_"),
+                            Style::default().fg(Color::White),
+                        ),
+                    ])
+                } else {
+                    Line::from(vec![
+                        Span::styled("Model: ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(custom_model.clone(), Style::default().fg(Color::Gray)),
+                    ])
+                };
+                frame.render_widget(Paragraph::new(model_line), rows[1]);
+
+                let hint = if *editing_model {
+                    "[Enter] replay with custom model  [Tab/Esc] back to list"
+                } else {
+                    "[j/k] pick target  [m] edit model  [Enter] replay  [Esc] cancel"
+                };
+                frame.render_widget(
+                    Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+                    rows[2],
+                );
+            }
+            ActiveModal::ExportPicker { trace_id, selected } => {
+                let popup = centered_rect(58, 8, area);
+                frame.render_widget(Clear, popup);
+
+                let block = Block::default()
+                    .title(Span::styled(
+                        format!(" Export Trace {} ", truncate_chars(trace_id, 18)),
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Green));
+                let inner = block.inner(popup);
+                frame.render_widget(block, popup);
+                if inner.width == 0 || inner.height < 2 {
+                    return;
+                }
+
+                let rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(1), Constraint::Length(1)])
+                    .split(inner);
+
+                let items: Vec<ListItem<'_>> = EXPORT_OPTIONS
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (_, label))| {
+                        let prefix = if idx == *selected { "> " } else { "  " };
+                        let style = if idx == *selected {
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(Color::Green)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::White)
+                        };
+                        ListItem::new(Line::from(Span::styled(format!("{prefix}{label}"), style)))
+                    })
+                    .collect();
+                let mut list_state = ListState::default();
+                list_state.select(Some((*selected).min(EXPORT_OPTIONS.len() - 1)));
+                frame.render_stateful_widget(List::new(items), rows[0], &mut list_state);
+
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        "[1-3] quick export  [Enter] save file  [Esc] cancel",
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    rows[1],
+                );
+            }
+        }
     }
 
     fn render_header(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -1801,4 +2471,393 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     let mut out: String = input.chars().take(max_chars - 1).collect();
     out.push('…');
     out
+}
+
+fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
+    let width = ((u32::from(area.width) * u32::from(percent_x.min(100))) / 100)
+        .max(10)
+        .min(u32::from(area.width)) as u16;
+    let clamped_height = height.min(area.height).max(1);
+    let x = area.x.saturating_add(area.width.saturating_sub(width) / 2);
+    let y = area
+        .y
+        .saturating_add(area.height.saturating_sub(clamped_height) / 2);
+    Rect::new(x, y, width, clamped_height)
+}
+
+fn shell_single_quote(input: &str) -> String {
+    format!("'{}'", input.replace('\'', "'\\''"))
+}
+
+fn sanitize_filename_component(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if sanitized.is_empty() {
+        "trace".to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// Formats a captured trace as a reproducible `curl` command, structured JSON, or Markdown report.
+pub fn format_trace_export(
+    trace: &CompletedTrace,
+    bind_addr: &str,
+    format: ExportFormat,
+) -> String {
+    match format {
+        ExportFormat::Curl => {
+            let endpoint = if trace.endpoint.starts_with('/') {
+                trace.endpoint.as_str()
+            } else {
+                "/v1/chat/completions"
+            };
+            let url = format!("http://{bind_addr}{endpoint}");
+            let stream_flag = if trace.stream { " -N" } else { "" };
+            let quoted_url = shell_single_quote(&url);
+            let quoted_body = shell_single_quote(&trace.request_json);
+            format!(
+                "#!/usr/bin/env bash\n# llmtap trace {} ({} / {})\ncurl -sS{stream_flag} -X POST {quoted_url} \\\n  -H 'Content-Type: application/json' \\\n  -d {quoted_body}\n",
+                trace.id, trace.backend, trace.model
+            )
+        }
+        ExportFormat::Json => {
+            let parsed_req = serde_json::from_str::<Value>(&trace.request_json)
+                .unwrap_or_else(|_| Value::String(trace.request_json.clone()));
+            let parsed_resp = trace.response_json.as_deref().map(|raw| {
+                serde_json::from_str::<Value>(raw)
+                    .unwrap_or_else(|_| Value::String(raw.to_string()))
+            });
+            let doc = json!({
+                "id": trace.id,
+                "ts": trace.ts,
+                "backend": trace.backend,
+                "model": trace.model,
+                "endpoint": trace.endpoint,
+                "stream": trace.stream,
+                "cache_hit": trace.cache_hit,
+                "status_code": trace.status_code,
+                "ttft_ms": trace.ttft_ms,
+                "total_ms": trace.total_ms,
+                "itl_p50_ms": trace.itl_p50_ms,
+                "itl_p95_ms": trace.itl_p95_ms,
+                "prompt_tokens": trace.prompt_tokens,
+                "completion_tokens": trace.completion_tokens,
+                "usage_estimated": trace.usage_estimated,
+                "tok_per_sec": trace.tok_per_sec,
+                "has_tool_calls": trace.has_tool_calls,
+                "request_headers": trace.request_headers,
+                "response_headers": trace.response_headers,
+                "request": parsed_req,
+                "response": parsed_resp,
+                "assembled_text": trace.assembled_text,
+                "tool_calls": resolve_trace_tool_calls(trace),
+                "error_msg": trace.error_msg,
+            });
+            serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string()) + "\n"
+        }
+        ExportFormat::Md => {
+            let mut md = String::new();
+            md.push_str(&format!("# llmtap Trace `{}`\n\n", trace.id));
+            md.push_str("| Field | Value |\n| --- | --- |\n");
+            md.push_str(&format!("| Timestamp | `{}` |\n", trace.ts));
+            md.push_str(&format!("| Endpoint | `{}` |\n", trace.endpoint));
+            md.push_str(&format!("| Backend | `{}` |\n", trace.backend));
+            md.push_str(&format!("| Model | `{}` |\n", trace.model));
+            md.push_str(&format!("| Status | `{}` |\n", trace.status_code));
+            md.push_str(&format!(
+                "| Cache | `{}` |\n",
+                if trace.cache_hit { "HIT" } else { "MISS" }
+            ));
+            md.push_str(&format!(
+                "| TTFT | `{}` |\n",
+                trace
+                    .ttft_ms
+                    .map(format_latency)
+                    .unwrap_or_else(|| "--".to_string())
+            ));
+            md.push_str(&format!(
+                "| Total | `{}` |\n",
+                format_latency(trace.total_ms)
+            ));
+            md.push_str(&format!(
+                "| Throughput | `{}` |\n",
+                trace
+                    .tok_per_sec
+                    .map(|v| format!("{v:.1} tok/s"))
+                    .unwrap_or_else(|| "--".to_string())
+            ));
+            md.push_str(&format!(
+                "| Tokens | `{} prompt / {} completion{}` |\n\n",
+                trace.prompt_tokens,
+                trace.completion_tokens,
+                if trace.usage_estimated { " (est)" } else { "" }
+            ));
+
+            md.push_str("## Request\n\n```json\n");
+            md.push_str(&pretty_json_or_raw(&trace.request_json));
+            md.push_str("\n```\n\n");
+
+            md.push_str("## Assistant Output\n\n");
+            if let Some(ref err_msg) = trace.error_msg {
+                md.push_str(&format!("> **Error:** `{err_msg}`\n\n"));
+            }
+            if !trace.assembled_text.is_empty() {
+                md.push_str(&trace.assembled_text);
+                md.push_str("\n\n");
+            } else {
+                md.push_str("_(no text output)_\n\n");
+            }
+
+            let tool_calls = resolve_trace_tool_calls(trace);
+            if !tool_calls.is_empty() {
+                md.push_str("## Tool Calls\n\n");
+                for tc in &tool_calls {
+                    let status = if is_tool_call_json_valid(tc) {
+                        "valid JSON"
+                    } else {
+                        "INVALID JSON"
+                    };
+                    md.push_str(&format!(
+                        "### `#{} {}` (`{}` — {status})\n\n```json\n{}\n```\n\n",
+                        tc.index,
+                        tc.function.name,
+                        tc.id,
+                        tc.pretty_arguments()
+                    ));
+                }
+            }
+
+            md
+        }
+    }
+}
+
+/// Writes a formatted trace export to a timestamped file inside `dir` and returns its path.
+pub fn export_trace_to_dir(
+    trace: &CompletedTrace,
+    bind_addr: &str,
+    format: ExportFormat,
+    dir: &Path,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let ext = match format {
+        ExportFormat::Curl => "sh",
+        ExportFormat::Json => "json",
+        ExportFormat::Md => "md",
+    };
+    let safe_id = sanitize_filename_component(&trace.id);
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S-%3f");
+    let filename = format!("llmtap-trace-{safe_id}-{stamp}.{ext}");
+    let path = dir.join(filename);
+    let content = format_trace_export(trace, bind_addr, format);
+    std::fs::write(&path, content)?;
+    Ok(path)
+}
+
+struct AsyncNotice {
+    message: String,
+    is_error: bool,
+}
+
+/// Launches the live `ratatui` inspector attached to `state`, preloading recent traces from
+/// SQLite, subscribing to live trace broadcasts, and polling keyboard input on a dedicated OS
+/// thread so Tokio worker threads never block.
+pub async fn run_tui(state: Arc<ProxyState>, bind_addr: SocketAddr) -> Result<()> {
+    install_terminal_panic_hook();
+
+    // Subscribe BEFORE querying SQLite so traces completing during startup are never missed.
+    let mut trace_rx = state.subscribe_traces();
+    let preloaded_stored = state
+        .storage()
+        .list_traces(TraceQuery {
+            limit: PRELOAD_TRACE_LIMIT,
+            model: None,
+            tools_only: false,
+        })
+        .await
+        .unwrap_or_default();
+
+    let mut app = TuiApp::with_bind_socket(
+        bind_addr,
+        state.cache_mode(),
+        state.router().health_snapshot(),
+    );
+    app.set_routing_catalog(state.config.backends.clone(), state.config.routes.clone());
+    app.preload_traces(
+        preloaded_stored
+            .into_iter()
+            .map(CompletedTrace::from)
+            .collect(),
+    );
+    for recent in state.recent_traces() {
+        app.push_trace(recent);
+    }
+
+    let guard = TerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(std::io::stdout());
+    let mut terminal = Terminal::new(backend).map_err(LlmtapError::Io)?;
+    terminal.clear().map_err(LlmtapError::Io)?;
+
+    // Dedicated OS thread polls crossterm events so Tokio worker threads never block.
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Event>();
+    let stop_input = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_input);
+    let input_thread = std::thread::Builder::new()
+        .name("llmtap-tui-input".to_string())
+        .spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match crossterm::event::poll(Duration::from_millis(50)) {
+                    Ok(true) => match crossterm::event::read() {
+                        Ok(ev) => {
+                            if input_tx.send(ev).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(LlmtapError::Io)?;
+
+    let (notice_tx, mut notice_rx) = mpsc::unbounded_channel::<AsyncNotice>();
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+
+    let run_result: Result<()> = loop {
+        if let Err(err) = terminal.draw(|frame| app.render(frame)) {
+            break Err(LlmtapError::Io(err));
+        }
+
+        if app.should_quit() {
+            break Ok(());
+        }
+
+        tokio::select! {
+            maybe_ev = input_rx.recv() => {
+                let Some(ev) = maybe_ev else {
+                    break Ok(());
+                };
+                if let Event::Key(key) = ev {
+                    if let Some(action) = app.handle_key_event(key) {
+                        match action {
+                            TuiAction::Quit => break Ok(()),
+                            TuiAction::CycleCacheMode(mode) => {
+                                state.set_cache_mode(mode);
+                            }
+                            TuiAction::Replay { trace, backend, model } => {
+                                let replay_state = Arc::clone(&state);
+                                let tx = notice_tx.clone();
+                                tokio::spawn(async move {
+                                    let notice = match replay_state
+                                        .replay_trace(&trace, Some(&backend), Some(&model))
+                                        .await
+                                    {
+                                        Ok(done) => AsyncNotice {
+                                            message: format!(
+                                                "Replay complete: {}/{} (HTTP {}, {})",
+                                                done.backend,
+                                                done.model,
+                                                done.status_code,
+                                                format_latency(done.total_ms)
+                                            ),
+                                            is_error: done.status_code >= 400
+                                                || done.error_msg.is_some(),
+                                        },
+                                        Err(err) => AsyncNotice {
+                                            message: format!("Replay failed: {err}"),
+                                            is_error: true,
+                                        },
+                                    };
+                                    let _ = tx.send(notice);
+                                });
+                            }
+                            TuiAction::Export { trace, format } => {
+                                let bind_str = app.bind_addr().to_string();
+                                let export_dir = std::env::current_dir()
+                                    .unwrap_or_else(|_| PathBuf::from("."));
+                                let tx = notice_tx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let notice = match export_trace_to_dir(
+                                        &trace,
+                                        &bind_str,
+                                        format,
+                                        &export_dir,
+                                    ) {
+                                        Ok(path) => {
+                                            let display_name = path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .map(str::to_owned)
+                                                .unwrap_or_else(|| path.display().to_string());
+                                            AsyncNotice {
+                                                message: format!("Exported trace to {display_name}"),
+                                                is_error: false,
+                                            }
+                                        }
+                                        Err(err) => AsyncNotice {
+                                            message: format!("Export failed: {err}"),
+                                            is_error: true,
+                                        },
+                                    };
+                                    let _ = tx.send(notice);
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            trace_res = trace_rx.recv() => {
+                match trace_res {
+                    Ok(trace) => app.push_trace(trace),
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        for recent in state.recent_traces() {
+                            app.push_trace(recent);
+                        }
+                        app.set_toast(
+                            format!("Trace stream lagged ({skipped} skipped); synced recent"),
+                            false,
+                        );
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break Ok(()),
+                }
+            }
+            maybe_notice = notice_rx.recv() => {
+                if let Some(notice) = maybe_notice {
+                    app.set_toast(notice.message, notice.is_error);
+                }
+            }
+            _ = tick.tick() => {
+                app.set_backends(state.router().health_snapshot());
+                app.set_cache_mode(state.cache_mode());
+                app.expire_toast();
+            }
+            _ = &mut ctrl_c => {
+                break Ok(());
+            }
+        }
+    };
+
+    stop_input.store(true, Ordering::Relaxed);
+    drop(input_rx);
+    drop(terminal);
+    drop(guard);
+    let _ = input_thread.join();
+
+    run_result
 }

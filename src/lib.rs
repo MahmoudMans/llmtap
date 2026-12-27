@@ -33,4 +33,8 @@ pub use storage::{
     CacheStats, CachedResponseMeta, Storage, StoredTrace, TraceQuery, HEADER_CACHE_BYPASS,
     HEADER_CACHE_FORCE,
 };
-pub use tui::{DetailTab, InputMode, StatusToast, TuiApp, MAX_TUI_TRACES};
+pub use tui::{
+    export_trace_to_dir, format_trace_export, install_terminal_panic_hook, restore_terminal,
+    run_tui, ActiveModal, DetailTab, InputMode, ReplayOption, StatusToast, TuiAction, TuiApp,
+    MAX_TUI_TRACES,
+};

@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chrono::Utc;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -370,6 +370,328 @@ impl ProxyState {
             })?;
         let model = requested_model.unwrap_or("default").to_string();
         Ok((default_backend, model))
+    }
+
+    /// Replays a previously captured trace asynchronously against the same backend/model or an
+    /// explicit alternate target, bypassing the cache and recording the fresh trace into SQLite
+    /// and the live broadcast channel.
+    pub async fn replay_trace(
+        self: &Arc<Self>,
+        trace: &CompletedTrace,
+        target_backend: Option<&str>,
+        target_model: Option<&str>,
+    ) -> Result<CompletedTrace> {
+        let mut payload: Value = serde_json::from_str(&trace.request_json).map_err(|err| {
+            LlmtapError::BadRequest(format!(
+                "trace '{}' request_json is invalid JSON: {err}",
+                trace.id
+            ))
+        })?;
+        if !payload.is_object() {
+            return Err(LlmtapError::BadRequest(format!(
+                "trace '{}' request_json must be a JSON object",
+                trace.id
+            )));
+        }
+
+        let backend = match target_backend.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => self.find_backend(name).cloned().ok_or_else(|| {
+                LlmtapError::BadRequest(format!("unknown backend '{name}' for replay"))
+            })?,
+            None => self
+                .find_backend(&trace.backend)
+                .or_else(|| self.config.backends.first())
+                .cloned()
+                .ok_or_else(|| {
+                    LlmtapError::NoHealthyBackends("no backends configured for replay".to_string())
+                })?,
+        };
+
+        let resolved_model = target_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trace.model.as_str())
+            .to_string();
+
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("model".to_string(), Value::String(resolved_model.clone()));
+        }
+
+        let endpoint = if trace.endpoint.starts_with('/') {
+            trace.endpoint.as_str()
+        } else {
+            "/v1/chat/completions"
+        };
+        let allow_stream = endpoint != "/v1/embeddings";
+        let wants_stream = allow_stream
+            && payload
+                .get("stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let prompt_bytes = compute_prompt_bytes(&payload);
+        let request_json =
+            serde_json::to_string(&payload).unwrap_or_else(|_| trace.request_json.clone());
+        let request_headers = vec![
+            (
+                header::CONTENT_TYPE.as_str().to_string(),
+                "application/json".to_string(),
+            ),
+            ("x-llmtap-replay-of".to_string(), trace.id.clone()),
+        ];
+
+        let new_trace_id = self.next_trace_id();
+        let req_start = Instant::now();
+        let timeout = Duration::from_millis(backend.timeout_ms.max(1));
+        let url = join_url(&backend.base_url, endpoint);
+
+        let send_result =
+            tokio::time::timeout(timeout, self.client.post(&url).json(&payload).send()).await;
+
+        let upstream_resp = match send_result {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
+                self.router.mark_unhealthy(&backend.name);
+                let is_timeout = err.is_timeout();
+                let status_code = if is_timeout { 504 } else { 502 };
+                let msg = format!("replay against backend '{}' failed: {err}", backend.name);
+                let failed = CompletedTrace {
+                    id: new_trace_id,
+                    ts: Utc::now().to_rfc3339(),
+                    backend: backend.name,
+                    model: resolved_model,
+                    endpoint: endpoint.to_string(),
+                    stream: wants_stream,
+                    cache_hit: false,
+                    status_code,
+                    ttft_ms: None,
+                    total_ms: req_start.elapsed().as_secs_f64() * 1000.0,
+                    itl_p50_ms: None,
+                    itl_p95_ms: None,
+                    prompt_tokens: estimate_tokens_from_bytes(prompt_bytes),
+                    completion_tokens: 0,
+                    usage_estimated: true,
+                    tok_per_sec: None,
+                    has_tool_calls: false,
+                    request_json,
+                    response_json: None,
+                    assembled_text: String::new(),
+                    tool_calls: Vec::new(),
+                    tool_calls_json: None,
+                    error_msg: Some(msg.clone()),
+                    request_headers,
+                    response_headers: Vec::new(),
+                    raw_sse_chunks: Vec::new(),
+                    raw_sse_truncated: false,
+                    malformed_sse_chunks: 0,
+                    saw_done: false,
+                };
+                let _ = self.storage.insert_trace(StoredTrace::from(&failed)).await;
+                self.record_trace(failed);
+                return Err(if is_timeout {
+                    LlmtapError::UpstreamTimeout(msg)
+                } else {
+                    LlmtapError::UpstreamTransport(msg)
+                });
+            }
+            Err(_) => {
+                self.router.mark_unhealthy(&backend.name);
+                let msg = format!(
+                    "replay against backend '{}' timed out after {}ms",
+                    backend.name,
+                    timeout.as_millis()
+                );
+                let failed = CompletedTrace {
+                    id: new_trace_id,
+                    ts: Utc::now().to_rfc3339(),
+                    backend: backend.name,
+                    model: resolved_model,
+                    endpoint: endpoint.to_string(),
+                    stream: wants_stream,
+                    cache_hit: false,
+                    status_code: 504,
+                    ttft_ms: None,
+                    total_ms: req_start.elapsed().as_secs_f64() * 1000.0,
+                    itl_p50_ms: None,
+                    itl_p95_ms: None,
+                    prompt_tokens: estimate_tokens_from_bytes(prompt_bytes),
+                    completion_tokens: 0,
+                    usage_estimated: true,
+                    tok_per_sec: None,
+                    has_tool_calls: false,
+                    request_json,
+                    response_json: None,
+                    assembled_text: String::new(),
+                    tool_calls: Vec::new(),
+                    tool_calls_json: None,
+                    error_msg: Some(msg.clone()),
+                    request_headers,
+                    response_headers: Vec::new(),
+                    raw_sse_chunks: Vec::new(),
+                    raw_sse_truncated: false,
+                    malformed_sse_chunks: 0,
+                    saw_done: false,
+                };
+                let _ = self.storage.insert_trace(StoredTrace::from(&failed)).await;
+                self.record_trace(failed);
+                return Err(LlmtapError::UpstreamTimeout(msg));
+            }
+        };
+
+        let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+            .unwrap_or(StatusCode::BAD_GATEWAY);
+        if is_retryable_status(status) {
+            self.router.mark_unhealthy(&backend.name);
+        } else if status.is_success() {
+            self.router
+                .mark_healthy(&backend.name, req_start.elapsed().as_millis() as u64);
+        }
+
+        let content_type = upstream_resp.headers().get(header::CONTENT_TYPE).cloned();
+        let stream_sse = allow_stream
+            && status.is_success()
+            && status != StatusCode::NO_CONTENT
+            && (is_event_stream_content_type(content_type.as_ref())
+                || (wants_stream && !is_json_content_type(content_type.as_ref())));
+
+        let replayed = if stream_sse {
+            let resolved_ct = content_type
+                .as_ref()
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("text/event-stream; charset=utf-8")
+                .to_string();
+            let mut collector = SseCollector::new(req_start, prompt_bytes);
+            let mut stream = upstream_resp.bytes_stream();
+            let mut stream_err: Option<String> = None;
+
+            loop {
+                let wait = if collector.is_done() {
+                    timeout.min(POST_DONE_EOF_GRACE)
+                } else {
+                    timeout
+                };
+                match tokio::time::timeout(wait, stream.next()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        if !chunk.is_empty() {
+                            collector.push_chunk(&chunk);
+                        }
+                    }
+                    Ok(Some(Err(err))) => {
+                        stream_err = Some(format!("replay stream error: {err}"));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        if !collector.is_done() {
+                            stream_err = Some(format!(
+                                "replay stream idle timeout after {}ms",
+                                timeout.as_millis()
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+
+            let summary = collector.finish();
+            let response_headers = vec![
+                (header::CONTENT_TYPE.as_str().to_string(), resolved_ct),
+                (HEADER_TRACE_ID.to_string(), new_trace_id.clone()),
+                (HEADER_BACKEND.to_string(), backend.name.clone()),
+                (HEADER_MODEL.to_string(), resolved_model.clone()),
+                (HEADER_CACHE.to_string(), "BYPASS".to_string()),
+            ];
+
+            CompletedTrace {
+                id: new_trace_id,
+                ts: Utc::now().to_rfc3339(),
+                backend: backend.name,
+                model: resolved_model,
+                endpoint: endpoint.to_string(),
+                stream: true,
+                cache_hit: false,
+                status_code: status.as_u16(),
+                ttft_ms: summary.ttft_ms,
+                total_ms: summary.total_ms,
+                itl_p50_ms: summary.itl_p50_ms,
+                itl_p95_ms: summary.itl_p95_ms,
+                prompt_tokens: summary.prompt_tokens,
+                completion_tokens: summary.completion_tokens,
+                usage_estimated: summary.usage_estimated,
+                tok_per_sec: summary.tok_per_sec,
+                has_tool_calls: summary.has_tool_calls,
+                request_json,
+                response_json: None,
+                assembled_text: summary.assembled_text,
+                tool_calls: summary.tool_calls,
+                tool_calls_json: summary.tool_calls_json,
+                error_msg: stream_err,
+                request_headers,
+                response_headers,
+                raw_sse_chunks: Vec::new(),
+                raw_sse_truncated: false,
+                malformed_sse_chunks: summary.malformed_chunks,
+                saw_done: summary.saw_done,
+            }
+        } else {
+            let body_timeout = timeout
+                .saturating_sub(req_start.elapsed())
+                .max(Duration::from_millis(1));
+            let resp_bytes = tokio::time::timeout(body_timeout, upstream_resp.bytes())
+                .await
+                .map_err(|_| {
+                    LlmtapError::UpstreamTimeout(format!(
+                        "replay body timed out after {}ms",
+                        timeout.as_millis()
+                    ))
+                })?
+                .map_err(|err| {
+                    LlmtapError::UpstreamTransport(format!("replay body read failed: {err}"))
+                })?;
+
+            let elapsed = req_start.elapsed();
+            let total_ms = elapsed.as_secs_f64() * 1000.0;
+            let resolved_ct = content_type
+                .as_ref()
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+            let mut response_headers = vec![
+                (header::CONTENT_TYPE.as_str().to_string(), resolved_ct),
+                (HEADER_TRACE_ID.to_string(), new_trace_id.clone()),
+                (HEADER_BACKEND.to_string(), backend.name.clone()),
+                (HEADER_MODEL.to_string(), resolved_model.clone()),
+                (HEADER_CACHE.to_string(), "BYPASS".to_string()),
+            ];
+            if status.is_success() {
+                response_headers
+                    .push((HEADER_TTFT_MS.to_string(), elapsed.as_millis().to_string()));
+            }
+
+            build_non_streaming_trace(NonStreamingTraceInput {
+                trace_id: new_trace_id,
+                backend: backend.name,
+                model: resolved_model,
+                endpoint: endpoint.to_string(),
+                stream: wants_stream,
+                status_code: status.as_u16(),
+                total_ms,
+                prompt_bytes,
+                request_json,
+                request_headers,
+                response_headers,
+                resp_bytes: &resp_bytes,
+            })
+        };
+
+        if let Err(err) = self
+            .storage
+            .insert_trace(StoredTrace::from(&replayed))
+            .await
+        {
+            tracing::warn!(trace_id = %replayed.id, error = %err, "failed to persist replayed trace");
+        }
+        self.record_trace(replayed.clone());
+        Ok(replayed)
     }
 }
 
