@@ -710,7 +710,7 @@ async fn forward_endpoint(
     raw_body: axum::body::Bytes,
     allow_stream: bool,
 ) -> std::result::Result<Response, LlmtapError> {
-    let mut payload: Value = serde_json::from_slice(&raw_body)
+    let payload: Value = serde_json::from_slice(&raw_body)
         .map_err(|err| LlmtapError::BadRequest(format!("invalid JSON body: {err}")))?;
     if !payload.is_object() {
         return Err(LlmtapError::BadRequest(
@@ -729,22 +729,317 @@ async fn forward_endpoint(
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-    let (backend, resolved_model) =
-        state.resolve_target(requested_model.as_deref(), prompt_chars)?;
-    let backend_name = backend.name.clone();
-    let url = join_url(&backend.base_url, path);
-    let timeout = Duration::from_millis(backend.timeout_ms.max(1));
-
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("model".to_string(), Value::String(resolved_model.clone()));
-    }
-    let request_json = serde_json::to_string(&payload).unwrap_or_default();
+    let raw_candidates = state
+        .router
+        .resolve_candidates(requested_model.as_deref(), prompt_chars)?;
+    let candidates = state.router.order_candidates_by_health(raw_candidates);
+    let original_request_json = serde_json::to_string(&payload).unwrap_or_default();
 
     let trace_id = state.next_trace_id();
     let req_start = Instant::now();
 
     let cache_mode = state.cache_mode();
     let cache_decision = evaluate_cache_policy(cache_mode, &payload, &req_headers);
+    if cache_decision == CacheDecision::UseCache {
+        let mut saw_lookup = false;
+        for candidate in &candidates {
+            let key = compute_cache_key(
+                &candidate.backend.name,
+                &candidate.model,
+                wants_stream,
+                &payload,
+            );
+            match state
+                .storage
+                .cache_get(&key, state.config.cache.ttl_secs)
+                .await
+            {
+                Ok(Some(entry)) => {
+                    state.runtime_cache_hits.fetch_add(1, Ordering::Relaxed);
+                    let elapsed = req_start.elapsed();
+                    let total_ms = elapsed.as_secs_f64() * 1000.0;
+                    let ttft_header_ms = elapsed.as_millis();
+                    let meta: CachedResponseMeta =
+                        serde_json::from_str(&entry.response_headers_json).unwrap_or_else(|_| {
+                            CachedResponseMeta {
+                                content_type: if entry.is_stream {
+                                    "text/event-stream; charset=utf-8".to_string()
+                                } else {
+                                    "application/json".to_string()
+                                },
+                                prompt_tokens: 0,
+                                completion_tokens: 0,
+                                usage_estimated: true,
+                                assembled_text: String::new(),
+                                tool_calls_json: None,
+                                has_tool_calls: false,
+                            }
+                        });
+
+                    let response_json = if entry.is_stream {
+                        None
+                    } else {
+                        String::from_utf8(entry.payload_blob.clone()).ok()
+                    };
+                    let tool_calls: Vec<AssembledToolCall> = meta
+                        .tool_calls_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default();
+
+                    let trace = CompletedTrace {
+                        id: trace_id.clone(),
+                        ts: Utc::now().to_rfc3339(),
+                        backend: candidate.backend.name.clone(),
+                        model: candidate.model.clone(),
+                        endpoint: path.to_string(),
+                        stream: entry.is_stream,
+                        cache_hit: true,
+                        status_code: StatusCode::OK.as_u16(),
+                        ttft_ms: Some(total_ms),
+                        total_ms,
+                        itl_p50_ms: None,
+                        itl_p95_ms: None,
+                        prompt_tokens: meta.prompt_tokens,
+                        completion_tokens: meta.completion_tokens,
+                        usage_estimated: meta.usage_estimated,
+                        tok_per_sec: None,
+                        has_tool_calls: meta.has_tool_calls,
+                        request_json: original_request_json,
+                        response_json,
+                        assembled_text: meta.assembled_text,
+                        tool_calls,
+                        tool_calls_json: meta.tool_calls_json,
+                        error_msg: None,
+                        raw_sse_chunks: Vec::new(),
+                        raw_sse_truncated: false,
+                        malformed_sse_chunks: 0,
+                        saw_done: entry.is_stream,
+                    };
+
+                    if let Err(err) = state.storage.insert_trace(StoredTrace::from(&trace)).await {
+                        tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist cache-hit trace");
+                    }
+                    state.record_trace(trace);
+
+                    let mut response = Response::new(Body::from(entry.payload_blob));
+                    *response.status_mut() = StatusCode::OK;
+                    let headers = response.headers_mut();
+                    if let Ok(ct) = HeaderValue::from_str(&meta.content_type) {
+                        headers.insert(header::CONTENT_TYPE, ct);
+                    } else {
+                        headers.insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static(if entry.is_stream {
+                                "text/event-stream; charset=utf-8"
+                            } else {
+                                "application/json"
+                            }),
+                        );
+                    }
+                    if entry.is_stream {
+                        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                        insert_header_safe(headers, "x-accel-buffering", "no");
+                    }
+                    insert_header_safe(headers, HEADER_TRACE_ID, &trace_id);
+                    insert_header_safe(headers, HEADER_BACKEND, &candidate.backend.name);
+                    insert_header_safe(headers, HEADER_MODEL, &candidate.model);
+                    insert_header_safe(headers, HEADER_CACHE, "HIT");
+                    if !entry.is_stream {
+                        insert_header_safe(headers, HEADER_TTFT_MS, &ttft_header_ms.to_string());
+                    }
+                    return Ok(response);
+                }
+                Ok(None) => {
+                    saw_lookup = true;
+                }
+                Err(err) => {
+                    tracing::warn!(cache_key = %key, error = %err, "cache lookup failed; falling through to upstream");
+                }
+            }
+        }
+        if saw_lookup {
+            state.runtime_cache_misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let cache_header = match cache_decision {
+        CacheDecision::UseCache => "MISS",
+        CacheDecision::Bypass { header } => header,
+    };
+
+    // Pre-byte failover loop: only retries next candidate before ANY response bytes are sent.
+    let mut selected: Option<(
+        crate::router::ResolvedCandidate,
+        reqwest::Response,
+        StatusCode,
+        Duration,
+    )> = None;
+    let total_candidates = candidates.len();
+    for (idx, candidate) in candidates.into_iter().enumerate() {
+        let is_last = idx + 1 == total_candidates;
+        let url = join_url(&candidate.backend.base_url, path);
+        let timeout = Duration::from_millis(candidate.backend.timeout_ms.max(1));
+
+        let mut candidate_payload = payload.clone();
+        if let Some(obj) = candidate_payload.as_object_mut() {
+            obj.insert("model".to_string(), Value::String(candidate.model.clone()));
+        }
+
+        let mut upstream_req = state.client.post(&url).json(&candidate_payload);
+        if let Some(auth) = req_headers.get(header::AUTHORIZATION) {
+            upstream_req = upstream_req.header(header::AUTHORIZATION, auth);
+        }
+
+        // Apply timeout to pre-byte connect + response headers (NOT total SSE stream lifetime).
+        let send_result = tokio::time::timeout(timeout, upstream_req.send()).await;
+        let upstream_resp = match send_result {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
+                state.router.mark_unhealthy(&candidate.backend.name);
+                let is_timeout = err.is_timeout();
+                let msg = if is_timeout {
+                    format!("backend '{}' timed out: {err}", candidate.backend.name)
+                } else {
+                    format!("backend '{}' request failed: {err}", candidate.backend.name)
+                };
+                if !is_last {
+                    tracing::warn!(
+                        trace_id = %trace_id,
+                        backend = %candidate.backend.name,
+                        error = %msg,
+                        "pre-byte failure; failing over to next candidate"
+                    );
+                    continue;
+                }
+                let status_code = if is_timeout { 504 } else { 502 };
+                let failed_trace = CompletedTrace {
+                    id: trace_id,
+                    ts: Utc::now().to_rfc3339(),
+                    backend: candidate.backend.name,
+                    model: candidate.model,
+                    endpoint: path.to_string(),
+                    stream: wants_stream,
+                    cache_hit: false,
+                    status_code,
+                    ttft_ms: None,
+                    total_ms: req_start.elapsed().as_secs_f64() * 1000.0,
+                    itl_p50_ms: None,
+                    itl_p95_ms: None,
+                    prompt_tokens: estimate_tokens_from_bytes(prompt_bytes),
+                    completion_tokens: 0,
+                    usage_estimated: true,
+                    tok_per_sec: None,
+                    has_tool_calls: false,
+                    request_json: original_request_json,
+                    response_json: None,
+                    assembled_text: String::new(),
+                    tool_calls: Vec::new(),
+                    tool_calls_json: None,
+                    error_msg: Some(msg.clone()),
+                    raw_sse_chunks: Vec::new(),
+                    raw_sse_truncated: false,
+                    malformed_sse_chunks: 0,
+                    saw_done: false,
+                };
+                let _ = state
+                    .storage
+                    .insert_trace(StoredTrace::from(&failed_trace))
+                    .await;
+                state.record_trace(failed_trace);
+                return Err(if is_timeout {
+                    LlmtapError::UpstreamTimeout(msg)
+                } else {
+                    LlmtapError::UpstreamTransport(msg)
+                });
+            }
+            Err(_) => {
+                state.router.mark_unhealthy(&candidate.backend.name);
+                let msg = format!(
+                    "backend '{}' timed out waiting for response headers after {}ms",
+                    candidate.backend.name,
+                    timeout.as_millis()
+                );
+                if !is_last {
+                    tracing::warn!(
+                        trace_id = %trace_id,
+                        backend = %candidate.backend.name,
+                        error = %msg,
+                        "pre-byte header timeout; failing over to next candidate"
+                    );
+                    continue;
+                }
+                let failed_trace = CompletedTrace {
+                    id: trace_id,
+                    ts: Utc::now().to_rfc3339(),
+                    backend: candidate.backend.name,
+                    model: candidate.model,
+                    endpoint: path.to_string(),
+                    stream: wants_stream,
+                    cache_hit: false,
+                    status_code: 504,
+                    ttft_ms: None,
+                    total_ms: req_start.elapsed().as_secs_f64() * 1000.0,
+                    itl_p50_ms: None,
+                    itl_p95_ms: None,
+                    prompt_tokens: estimate_tokens_from_bytes(prompt_bytes),
+                    completion_tokens: 0,
+                    usage_estimated: true,
+                    tok_per_sec: None,
+                    has_tool_calls: false,
+                    request_json: original_request_json,
+                    response_json: None,
+                    assembled_text: String::new(),
+                    tool_calls: Vec::new(),
+                    tool_calls_json: None,
+                    error_msg: Some(msg.clone()),
+                    raw_sse_chunks: Vec::new(),
+                    raw_sse_truncated: false,
+                    malformed_sse_chunks: 0,
+                    saw_done: false,
+                };
+                let _ = state
+                    .storage
+                    .insert_trace(StoredTrace::from(&failed_trace))
+                    .await;
+                state.record_trace(failed_trace);
+                return Err(LlmtapError::UpstreamTimeout(msg));
+            }
+        };
+
+        let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+            .unwrap_or(StatusCode::BAD_GATEWAY);
+        if is_retryable_status(status) {
+            state.router.mark_unhealthy(&candidate.backend.name);
+            if !is_last {
+                tracing::warn!(
+                    trace_id = %trace_id,
+                    backend = %candidate.backend.name,
+                    status = status.as_u16(),
+                    "pre-byte retryable HTTP status; failing over to next candidate"
+                );
+                continue;
+            }
+        } else if status.is_success() {
+            state.router.mark_healthy(
+                &candidate.backend.name,
+                req_start.elapsed().as_millis() as u64,
+            );
+        }
+
+        selected = Some((candidate, upstream_resp, status, timeout));
+        break;
+    }
+
+    let Some((winner, upstream_resp, status, timeout)) = selected else {
+        return Err(LlmtapError::NoHealthyBackends(
+            "all candidate backends failed".to_string(),
+        ));
+    };
+
+    let backend_name = winner.backend.name;
+    let resolved_model = winner.model;
+    let request_json = original_request_json;
     let cache_key = if cache_decision == CacheDecision::UseCache {
         Some(compute_cache_key(
             &backend_name,
@@ -756,147 +1051,7 @@ async fn forward_endpoint(
         None
     };
 
-    if let Some(ref key) = cache_key {
-        match state
-            .storage
-            .cache_get(key, state.config.cache.ttl_secs)
-            .await
-        {
-            Ok(Some(entry)) => {
-                state.runtime_cache_hits.fetch_add(1, Ordering::Relaxed);
-                let elapsed = req_start.elapsed();
-                let total_ms = elapsed.as_secs_f64() * 1000.0;
-                let ttft_header_ms = elapsed.as_millis();
-                let meta: CachedResponseMeta = serde_json::from_str(&entry.response_headers_json)
-                    .unwrap_or_else(|_| CachedResponseMeta {
-                        content_type: if entry.is_stream {
-                            "text/event-stream; charset=utf-8".to_string()
-                        } else {
-                            "application/json".to_string()
-                        },
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        usage_estimated: true,
-                        assembled_text: String::new(),
-                        tool_calls_json: None,
-                        has_tool_calls: false,
-                    });
-
-                let response_json = if entry.is_stream {
-                    None
-                } else {
-                    String::from_utf8(entry.payload_blob.clone()).ok()
-                };
-                let tool_calls: Vec<AssembledToolCall> = meta
-                    .tool_calls_json
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_default();
-
-                let trace = CompletedTrace {
-                    id: trace_id.clone(),
-                    ts: Utc::now().to_rfc3339(),
-                    backend: backend_name.clone(),
-                    model: resolved_model.clone(),
-                    endpoint: path.to_string(),
-                    stream: entry.is_stream,
-                    cache_hit: true,
-                    status_code: StatusCode::OK.as_u16(),
-                    ttft_ms: Some(total_ms),
-                    total_ms,
-                    itl_p50_ms: None,
-                    itl_p95_ms: None,
-                    prompt_tokens: meta.prompt_tokens,
-                    completion_tokens: meta.completion_tokens,
-                    usage_estimated: meta.usage_estimated,
-                    tok_per_sec: None,
-                    has_tool_calls: meta.has_tool_calls,
-                    request_json,
-                    response_json,
-                    assembled_text: meta.assembled_text,
-                    tool_calls,
-                    tool_calls_json: meta.tool_calls_json,
-                    error_msg: None,
-                    raw_sse_chunks: Vec::new(),
-                    raw_sse_truncated: false,
-                    malformed_sse_chunks: 0,
-                    saw_done: entry.is_stream,
-                };
-
-                if let Err(err) = state.storage.insert_trace(StoredTrace::from(&trace)).await {
-                    tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist cache-hit trace");
-                }
-                state.record_trace(trace);
-
-                let mut response = Response::new(Body::from(entry.payload_blob));
-                *response.status_mut() = StatusCode::OK;
-                let headers = response.headers_mut();
-                if let Ok(ct) = HeaderValue::from_str(&meta.content_type) {
-                    headers.insert(header::CONTENT_TYPE, ct);
-                } else {
-                    headers.insert(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static(if entry.is_stream {
-                            "text/event-stream; charset=utf-8"
-                        } else {
-                            "application/json"
-                        }),
-                    );
-                }
-                if entry.is_stream {
-                    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-                    insert_header_safe(headers, "x-accel-buffering", "no");
-                }
-                insert_header_safe(headers, HEADER_TRACE_ID, &trace_id);
-                insert_header_safe(headers, HEADER_BACKEND, &backend_name);
-                insert_header_safe(headers, HEADER_MODEL, &resolved_model);
-                insert_header_safe(headers, HEADER_CACHE, "HIT");
-                if !entry.is_stream {
-                    insert_header_safe(headers, HEADER_TTFT_MS, &ttft_header_ms.to_string());
-                }
-                return Ok(response);
-            }
-            Ok(None) => {
-                state.runtime_cache_misses.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(err) => {
-                tracing::warn!(cache_key = %key, error = %err, "cache lookup failed; falling through to upstream");
-            }
-        }
-    }
-
-    let cache_header = match cache_decision {
-        CacheDecision::UseCache => "MISS",
-        CacheDecision::Bypass { header } => header,
-    };
-
-    let mut upstream_req = state.client.post(&url).json(&payload);
-    if let Some(auth) = req_headers.get(header::AUTHORIZATION) {
-        upstream_req = upstream_req.header(header::AUTHORIZATION, auth);
-    }
-
-    // Apply timeout to pre-byte connect + response headers (NOT total SSE stream lifetime).
-    let upstream_resp = tokio::time::timeout(timeout, upstream_req.send())
-        .await
-        .map_err(|_| {
-            LlmtapError::UpstreamTimeout(format!(
-                "backend '{backend_name}' timed out waiting for response headers after {}ms",
-                timeout.as_millis()
-            ))
-        })?
-        .map_err(|err| {
-            if err.is_timeout() {
-                LlmtapError::UpstreamTimeout(format!("backend '{backend_name}' timed out: {err}"))
-            } else {
-                LlmtapError::UpstreamTransport(format!(
-                    "backend '{backend_name}' request failed: {err}"
-                ))
-            }
-        })?;
-
-    // Inspect upstream status & content-type BEFORE sending any body bytes downstream.
-    let status =
-        StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    // Inspect upstream content-type BEFORE sending any body bytes downstream.
     let content_type = upstream_resp.headers().get(header::CONTENT_TYPE).cloned();
     let stream_sse = allow_stream
         && status.is_success()
@@ -1262,6 +1417,16 @@ async fn healthz_handler(State(state): State<Arc<ProxyState>>) -> impl IntoRespo
         },
         "backends": backend_statuses
     }))
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
 }
 
 fn is_json_content_type(ct: Option<&HeaderValue>) -> bool {
