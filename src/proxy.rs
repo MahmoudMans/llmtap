@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -6,8 +7,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -34,6 +35,10 @@ pub const HEADER_TTFT_MS: &str = "x-llmtap-ttft-ms";
 
 const MAX_RECENT_TRACES: usize = 256;
 const TRACE_BROADCAST_CAPACITY: usize = 256;
+/// Maximum raw SSE byte payload retained in memory per trace for deterministic cache replay (16 MiB).
+pub const MAX_RAW_SSE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum inbound HTTP request body size accepted by the proxy (32 MiB for large local contexts).
+const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Complete telemetry & payload summary captured for every proxied LLM request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +69,8 @@ pub struct CompletedTrace {
     /// Raw SSE byte chunks recorded verbatim by the stream tee for deterministic cache replay.
     #[serde(skip)]
     pub raw_sse_chunks: Vec<Bytes>,
+    /// True when the raw SSE payload exceeded [`MAX_RAW_SSE_CAPTURE_BYTES`] and capture was dropped.
+    pub raw_sse_truncated: bool,
     pub malformed_sse_chunks: usize,
     pub saw_done: bool,
 }
@@ -216,6 +223,7 @@ pub fn build_proxy_router(state: Arc<ProxyState>) -> Router {
         .route("/v1/embeddings", post(embeddings_handler))
         .route("/v1/models", get(models_handler))
         .route("/healthz", get(healthz_handler))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 
@@ -272,24 +280,40 @@ struct StreamTraceMeta {
 
 /// Zero-buffering SSE stream tee that yields every upstream `Bytes` chunk immediately downstream
 /// while feeding a zero-copy reference into [`SseCollector`] and collecting raw chunks for
-/// trace/cache completion on `[DONE]`/EOF (or partial completion on drop/error).
+/// trace/cache completion on `[DONE]`/EOF (or partial completion on drop/error/idle timeout).
 struct SseTeeStream {
     upstream: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send>>,
+    idle_timeout: Duration,
+    idle_sleep: Pin<Box<tokio::time::Sleep>>,
     collector: Option<SseCollector>,
     raw_chunks: Vec<Bytes>,
+    raw_bytes_captured: usize,
+    max_raw_capture_bytes: usize,
+    raw_chunks_truncated: bool,
     meta: Option<StreamTraceMeta>,
     finished: bool,
 }
 
 impl SseTeeStream {
-    fn new<S>(upstream: S, collector: SseCollector, meta: StreamTraceMeta) -> Self
+    fn new<S>(
+        upstream: S,
+        collector: SseCollector,
+        meta: StreamTraceMeta,
+        idle_timeout: Duration,
+        max_raw_capture_bytes: usize,
+    ) -> Self
     where
         S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send + 'static,
     {
         Self {
             upstream: Box::pin(upstream),
+            idle_timeout,
+            idle_sleep: Box::pin(tokio::time::sleep(idle_timeout)),
             collector: Some(collector),
             raw_chunks: Vec::new(),
+            raw_bytes_captured: 0,
+            max_raw_capture_bytes,
+            raw_chunks_truncated: false,
             meta: Some(meta),
             finished: false,
         }
@@ -305,6 +329,7 @@ impl SseTeeStream {
             return;
         };
         let raw_chunks = std::mem::take(&mut self.raw_chunks);
+        let raw_sse_truncated = self.raw_chunks_truncated;
         let summary = collector.finish();
 
         let trace = CompletedTrace {
@@ -332,6 +357,7 @@ impl SseTeeStream {
             tool_calls_json: summary.tool_calls_json,
             error_msg,
             raw_sse_chunks: raw_chunks,
+            raw_sse_truncated,
             malformed_sse_chunks: summary.malformed_chunks,
             saw_done: summary.saw_done,
         };
@@ -345,14 +371,50 @@ impl Stream for SseTeeStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(None);
+        }
+
         match this.upstream.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => match this.idle_sleep.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(()) => {
+                    let saw_done = this.collector.as_ref().is_some_and(SseCollector::is_done);
+                    if saw_done {
+                        this.finalize(None);
+                        Poll::Ready(None)
+                    } else {
+                        let msg = format!(
+                            "upstream stream idle timeout after {}ms",
+                            this.idle_timeout.as_millis()
+                        );
+                        this.finalize(Some(msg.clone()));
+                        Poll::Ready(Some(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            msg,
+                        ))))
+                    }
+                }
+            },
             Poll::Ready(Some(Ok(chunk))) => {
                 if !chunk.is_empty() {
+                    this.idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + this.idle_timeout);
                     if let Some(collector) = this.collector.as_mut() {
                         collector.push_chunk(&chunk);
                     }
-                    this.raw_chunks.push(chunk.clone());
+                    if !this.raw_chunks_truncated {
+                        if this.raw_bytes_captured.saturating_add(chunk.len())
+                            <= this.max_raw_capture_bytes
+                        {
+                            this.raw_bytes_captured += chunk.len();
+                            this.raw_chunks.push(chunk.clone());
+                        } else {
+                            this.raw_chunks.clear();
+                            this.raw_chunks_truncated = true;
+                        }
+                    }
                 }
                 Poll::Ready(Some(Ok(chunk)))
             }
@@ -385,33 +447,42 @@ impl Drop for SseTeeStream {
 
 async fn chat_completions_handler(
     State(state): State<Arc<ProxyState>>,
+    req_headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> std::result::Result<Response, LlmtapError> {
-    forward_endpoint(state, "/v1/chat/completions", body, true).await
+    forward_endpoint(state, "/v1/chat/completions", req_headers, body, true).await
 }
 
 async fn completions_handler(
     State(state): State<Arc<ProxyState>>,
+    req_headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> std::result::Result<Response, LlmtapError> {
-    forward_endpoint(state, "/v1/completions", body, true).await
+    forward_endpoint(state, "/v1/completions", req_headers, body, true).await
 }
 
 async fn embeddings_handler(
     State(state): State<Arc<ProxyState>>,
+    req_headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> std::result::Result<Response, LlmtapError> {
-    forward_endpoint(state, "/v1/embeddings", body, false).await
+    forward_endpoint(state, "/v1/embeddings", req_headers, body, false).await
 }
 
 async fn forward_endpoint(
     state: Arc<ProxyState>,
     path: &str,
+    req_headers: HeaderMap,
     raw_body: axum::body::Bytes,
     allow_stream: bool,
 ) -> std::result::Result<Response, LlmtapError> {
     let mut payload: Value = serde_json::from_slice(&raw_body)
         .map_err(|err| LlmtapError::BadRequest(format!("invalid JSON body: {err}")))?;
+    if !payload.is_object() {
+        return Err(LlmtapError::BadRequest(
+            "request body must be a JSON object".to_string(),
+        ));
+    }
     let requested_model = payload
         .get("model")
         .and_then(Value::as_str)
@@ -443,13 +514,20 @@ async fn forward_endpoint(
     };
 
     let req_start = Instant::now();
-    let upstream_resp = state
-        .client
-        .post(&url)
-        .timeout(timeout)
-        .json(&payload)
-        .send()
+    let mut upstream_req = state.client.post(&url).json(&payload);
+    if let Some(auth) = req_headers.get(header::AUTHORIZATION) {
+        upstream_req = upstream_req.header(header::AUTHORIZATION, auth);
+    }
+
+    // Apply timeout to pre-byte connect + response headers (NOT total SSE stream lifetime).
+    let upstream_resp = tokio::time::timeout(timeout, upstream_req.send())
         .await
+        .map_err(|_| {
+            LlmtapError::UpstreamTimeout(format!(
+                "backend '{backend_name}' timed out waiting for response headers after {}ms",
+                timeout.as_millis()
+            ))
+        })?
         .map_err(|err| {
             if err.is_timeout() {
                 LlmtapError::UpstreamTimeout(format!("backend '{backend_name}' timed out: {err}"))
@@ -464,8 +542,11 @@ async fn forward_endpoint(
     let status =
         StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = upstream_resp.headers().get(header::CONTENT_TYPE).cloned();
-    let stream_sse =
-        wants_stream && status.is_success() && !is_json_content_type(content_type.as_ref());
+    let stream_sse = allow_stream
+        && status.is_success()
+        && status != StatusCode::NO_CONTENT
+        && (is_event_stream_content_type(content_type.as_ref())
+            || (wants_stream && !is_json_content_type(content_type.as_ref())));
 
     if stream_sse {
         let collector = SseCollector::new(req_start, prompt_bytes);
@@ -478,7 +559,13 @@ async fn forward_endpoint(
             status_code: status.as_u16(),
             request_json,
         };
-        let tee_stream = SseTeeStream::new(upstream_resp.bytes_stream(), collector, meta);
+        let tee_stream = SseTeeStream::new(
+            upstream_resp.bytes_stream(),
+            collector,
+            meta,
+            timeout,
+            MAX_RAW_SSE_CAPTURE_BYTES,
+        );
 
         let mut response = Response::new(Body::from_stream(tee_stream));
         *response.status_mut() = status;
@@ -501,15 +588,28 @@ async fn forward_endpoint(
         return Ok(response);
     }
 
-    let resp_bytes = upstream_resp.bytes().await.map_err(|err| {
-        if err.is_timeout() {
-            LlmtapError::UpstreamTimeout(format!("backend '{backend_name}' body timed out: {err}"))
-        } else {
-            LlmtapError::UpstreamTransport(format!(
-                "backend '{backend_name}' body read failed: {err}"
+    let body_timeout = timeout
+        .saturating_sub(req_start.elapsed())
+        .max(Duration::from_millis(1));
+    let resp_bytes = tokio::time::timeout(body_timeout, upstream_resp.bytes())
+        .await
+        .map_err(|_| {
+            LlmtapError::UpstreamTimeout(format!(
+                "backend '{backend_name}' body timed out after {}ms",
+                timeout.as_millis()
             ))
-        }
-    })?;
+        })?
+        .map_err(|err| {
+            if err.is_timeout() {
+                LlmtapError::UpstreamTimeout(format!(
+                    "backend '{backend_name}' body timed out: {err}"
+                ))
+            } else {
+                LlmtapError::UpstreamTransport(format!(
+                    "backend '{backend_name}' body read failed: {err}"
+                ))
+            }
+        })?;
     let elapsed = req_start.elapsed();
     let total_ms = elapsed.as_secs_f64() * 1000.0;
     let ttft_header_ms = elapsed.as_millis();
@@ -543,7 +643,9 @@ async fn forward_endpoint(
     insert_header_safe(headers, HEADER_BACKEND, &backend_name);
     insert_header_safe(headers, HEADER_MODEL, &resolved_model);
     insert_header_safe(headers, HEADER_CACHE, cache_header);
-    insert_header_safe(headers, HEADER_TTFT_MS, &ttft_header_ms.to_string());
+    if status.is_success() {
+        insert_header_safe(headers, HEADER_TTFT_MS, &ttft_header_ms.to_string());
+    }
 
     Ok(response)
 }
@@ -629,6 +731,12 @@ fn build_non_streaming_trace(input: NonStreamingTraceInput<'_>) -> CompletedTrac
         None
     };
 
+    let ttft_ms = if input.status_code < 400 {
+        Some(input.total_ms)
+    } else {
+        None
+    };
+
     CompletedTrace {
         id: input.trace_id,
         ts: Utc::now().to_rfc3339(),
@@ -638,7 +746,7 @@ fn build_non_streaming_trace(input: NonStreamingTraceInput<'_>) -> CompletedTrac
         stream: input.stream,
         cache_hit: false,
         status_code: input.status_code,
-        ttft_ms: Some(input.total_ms),
+        ttft_ms,
         total_ms: input.total_ms,
         itl_p50_ms: None,
         itl_p95_ms: None,
@@ -654,6 +762,7 @@ fn build_non_streaming_trace(input: NonStreamingTraceInput<'_>) -> CompletedTrac
         tool_calls_json,
         error_msg,
         raw_sse_chunks: Vec::new(),
+        raw_sse_truncated: false,
         malformed_sse_chunks: 0,
         saw_done: false,
     }
@@ -742,7 +851,12 @@ async fn healthz_handler(State(state): State<Arc<ProxyState>>) -> impl IntoRespo
 
 fn is_json_content_type(ct: Option<&HeaderValue>) -> bool {
     ct.and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.to_ascii_lowercase().contains("application/json"))
+        .is_some_and(|s| s.to_ascii_lowercase().contains("json"))
+}
+
+fn is_event_stream_content_type(ct: Option<&HeaderValue>) -> bool {
+    ct.and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"))
 }
 
 fn join_url(base_url: &str, path: &str) -> String {
@@ -759,28 +873,36 @@ fn insert_header_safe(headers: &mut axum::http::HeaderMap, name: &'static str, v
 
 fn compute_prompt_chars(payload: &Value) -> usize {
     if let Some(messages) = payload.get("messages").and_then(Value::as_array) {
-        return messages
-            .iter()
-            .filter_map(|m| m.get("content"))
-            .map(content_value_chars)
-            .sum();
+        return messages.iter().map(message_value_chars).sum();
     }
-    if let Some(prompt) = payload.get("prompt").and_then(Value::as_str) {
-        return prompt.chars().count();
+    if let Some(prompt) = payload.get("prompt") {
+        return match prompt {
+            Value::String(s) => s.chars().count(),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.chars().count())
+                .sum(),
+            _ => 0,
+        };
     }
-    if let Some(input) = payload.get("input").and_then(Value::as_str) {
-        return input.chars().count();
+    if let Some(input) = payload.get("input") {
+        return match input {
+            Value::String(s) => s.chars().count(),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.chars().count())
+                .sum(),
+            _ => 0,
+        };
     }
     0
 }
 
 fn compute_prompt_bytes(payload: &Value) -> usize {
     if let Some(messages) = payload.get("messages").and_then(Value::as_array) {
-        return messages
-            .iter()
-            .filter_map(|m| m.get("content"))
-            .map(content_value_bytes)
-            .sum();
+        return messages.iter().map(message_value_bytes).sum();
     }
     if let Some(prompt) = payload.get("prompt") {
         return match prompt {
@@ -797,6 +919,26 @@ fn compute_prompt_bytes(payload: &Value) -> usize {
         };
     }
     0
+}
+
+fn message_value_chars(message: &Value) -> usize {
+    let content = message.get("content").map(content_value_chars).unwrap_or(0);
+    let tool_calls = message
+        .get("tool_calls")
+        .and_then(|tc| serde_json::to_string(tc).ok())
+        .map(|s| s.chars().count())
+        .unwrap_or(0);
+    content + tool_calls
+}
+
+fn message_value_bytes(message: &Value) -> usize {
+    let content = message.get("content").map(content_value_bytes).unwrap_or(0);
+    let tool_calls = message
+        .get("tool_calls")
+        .and_then(|tc| serde_json::to_string(tc).ok())
+        .map(|s| s.len())
+        .unwrap_or(0);
+    content + tool_calls
 }
 
 fn content_value_chars(value: &Value) -> usize {
@@ -828,4 +970,122 @@ fn unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::{stream, StreamExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn sse_tee_stream_caps_raw_capture_without_dropping_downstream_bytes() {
+        let state = Arc::new(ProxyState::new(Config::default()));
+        let trace_id = state.next_trace_id();
+        let req_start = Instant::now();
+
+        let chunks = vec![
+            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"alpha\"}}]}\n\n"),
+            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\" beta\"}}]}\n\n"),
+            Bytes::from_static(b"data: [DONE]\n\n"),
+        ];
+        let expected_all: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+        let upstream = stream::iter(chunks.into_iter().map(Ok::<Bytes, reqwest::Error>));
+
+        let meta = StreamTraceMeta {
+            state: Arc::clone(&state),
+            trace_id: trace_id.clone(),
+            backend: "mock".to_string(),
+            model: "test-model".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            status_code: 200,
+            request_json: "{}".to_string(),
+        };
+
+        // Cap below total payload size so capture truncates while downstream forwarding stays verbatim.
+        let mut tee = SseTeeStream::new(
+            upstream,
+            SseCollector::new(req_start, 16),
+            meta,
+            Duration::from_secs(5),
+            40,
+        );
+
+        let mut received = Vec::new();
+        while let Some(item) = tee.next().await {
+            let chunk = item.expect("tee yields chunk");
+            received.extend_from_slice(&chunk);
+        }
+
+        assert_eq!(received, expected_all);
+        let trace = state.find_trace(&trace_id).expect("trace committed");
+        assert!(trace.raw_sse_truncated);
+        assert!(trace.raw_sse_chunks.is_empty());
+        assert_eq!(trace.assembled_text, "alpha beta");
+        assert!(trace.saw_done);
+        assert!(trace.error_msg.is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_tee_stream_closes_cleanly_on_post_done_upstream_hang() {
+        let state = Arc::new(ProxyState::new(Config::default()));
+        let trace_id = state.next_trace_id();
+        let req_start = Instant::now();
+
+        let done_chunks = stream::iter(vec![
+            Ok::<Bytes, reqwest::Error>(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            )),
+            Ok::<Bytes, reqwest::Error>(Bytes::from_static(b"data: [DONE]\n\n")),
+        ]);
+        // Append a permanently pending stream simulating an upstream that never closes EOF after [DONE].
+        let hanging_upstream = done_chunks.chain(stream::pending());
+
+        let meta = StreamTraceMeta {
+            state: Arc::clone(&state),
+            trace_id: trace_id.clone(),
+            backend: "mock".to_string(),
+            model: "test-model".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            status_code: 200,
+            request_json: "{}".to_string(),
+        };
+
+        let mut tee = SseTeeStream::new(
+            hanging_upstream,
+            SseCollector::new(req_start, 8),
+            meta,
+            Duration::from_millis(60),
+            MAX_RAW_SSE_CAPTURE_BYTES,
+        );
+
+        let mut chunks_seen = 0usize;
+        while let Some(item) = tee.next().await {
+            assert!(item.is_ok(), "post-[DONE] hang should close cleanly");
+            chunks_seen += 1;
+        }
+        assert_eq!(chunks_seen, 2);
+
+        let trace = state.find_trace(&trace_id).expect("trace committed");
+        assert!(trace.saw_done);
+        assert!(trace.error_msg.is_none());
+        assert_eq!(trace.assembled_text, "ok");
+    }
+
+    #[test]
+    fn compute_prompt_counts_array_prompts_and_message_tool_calls() {
+        let array_prompt = json!({ "prompt": ["hello", " world"] });
+        assert_eq!(compute_prompt_chars(&array_prompt), 11);
+        assert_eq!(compute_prompt_bytes(&array_prompt), 11);
+
+        let tool_msg = json!({
+            "messages": [{
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{"id": "c1", "function": {"name": "ping", "arguments": "{}"}}]
+            }]
+        });
+        assert!(compute_prompt_chars(&tool_msg) > 20);
+        assert!(compute_prompt_bytes(&tool_msg) > 20);
+    }
 }
