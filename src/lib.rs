@@ -3,6 +3,7 @@ pub mod config;
 pub mod error;
 pub mod mock_server;
 pub mod proxy;
+pub mod router;
 pub mod sse;
 pub mod storage;
 
@@ -12,6 +13,10 @@ pub use mock_server::{run_mock_server, spawn_mock_server, MockServerConfig, Runn
 pub use proxy::{
     build_proxy_router, run_proxy_server, spawn_proxy_server, spawn_proxy_server_with_state,
     CompletedTrace, ProxyState,
+};
+pub use router::{
+    compute_prompt_bytes, compute_prompt_chars, join_url, BackendHealth, HealthStatus,
+    ResolvedCandidate, SmartRouter,
 };
 pub use sse::{
     compute_percentile, estimate_tokens_from_bytes, extract_non_streaming_tool_calls,
