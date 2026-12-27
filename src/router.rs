@@ -1,12 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use crate::config::{BackendConfig, RouteConfig, RouteTarget};
 use crate::error::{LlmtapError, Result};
+
+/// Default interval between background backend health probes.
+pub const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Live health state of a configured backend server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +229,156 @@ impl SmartRouter {
             .unwrap_or(HealthStatus::Unknown)
     }
 
+    /// Returns a snapshot of all configured backends' health states in config order.
+    pub fn health_snapshot(&self) -> Vec<BackendHealth> {
+        let guard = self
+            .health
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.backends
+            .iter()
+            .map(|b| {
+                guard
+                    .get(&b.name)
+                    .cloned()
+                    .unwrap_or_else(|| BackendHealth {
+                        name: b.name.clone(),
+                        base_url: b.base_url.clone(),
+                        status: HealthStatus::Unknown,
+                        latency_ms: None,
+                        last_checked_epoch_ms: None,
+                    })
+            })
+            .collect()
+    }
+
+    /// Records a backend as unhealthy after a transport error, timeout, or retryable 5xx.
+    pub fn mark_unhealthy(&self, name: &str) {
+        let now_ms = current_epoch_ms();
+        let mut guard = self
+            .health
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get_mut(name) {
+            entry.status = HealthStatus::Unhealthy;
+            entry.latency_ms = None;
+            entry.last_checked_epoch_ms = Some(now_ms);
+        }
+    }
+
+    /// Records a backend as healthy with an observed latency sample.
+    pub fn mark_healthy(&self, name: &str, latency_ms: u64) {
+        let now_ms = current_epoch_ms();
+        let mut guard = self
+            .health
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get_mut(name) {
+            entry.status = HealthStatus::Healthy;
+            entry.latency_ms = Some(latency_ms);
+            entry.last_checked_epoch_ms = Some(now_ms);
+        }
+    }
+
+    /// Probes a single backend's configured `health_path`, updates stored health, and returns it.
+    pub async fn probe_backend(&self, backend: &BackendConfig) -> BackendHealth {
+        let url = join_url(&backend.base_url, &backend.health_path);
+        let start = Instant::now();
+        let result = self
+            .client
+            .get(&url)
+            .timeout(self.probe_timeout)
+            .send()
+            .await;
+        let now_ms = current_epoch_ms();
+        let (status, latency_ms) = match result {
+            Ok(resp) if resp.status().is_success() => (
+                HealthStatus::Healthy,
+                Some(start.elapsed().as_millis() as u64),
+            ),
+            _ => (HealthStatus::Unhealthy, None),
+        };
+        let snapshot = BackendHealth {
+            name: backend.name.clone(),
+            base_url: backend.base_url.clone(),
+            status,
+            latency_ms,
+            last_checked_epoch_ms: Some(now_ms),
+        };
+
+        let mut guard = self
+            .health
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(backend.name.clone(), snapshot.clone());
+        snapshot
+    }
+
+    /// Probes all configured backends concurrently.
+    pub async fn probe_all(&self) -> Vec<BackendHealth> {
+        let futures = self.backends.iter().map(|b| self.probe_backend(b));
+        join_all(futures).await
+    }
+
+    /// Probes backends whose state is `Unknown`, or `Unhealthy` and older than `min_stale`.
+    pub async fn probe_unhealthy_or_unknown(&self, min_stale: Duration) {
+        let now_ms = current_epoch_ms();
+        let stale_ms = u64::try_from(min_stale.as_millis()).unwrap_or(u64::MAX);
+        let targets: Vec<BackendConfig> = {
+            let guard = self
+                .health
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.backends
+                .iter()
+                .filter(|b| match guard.get(&b.name) {
+                    None => true,
+                    Some(h) if h.status == HealthStatus::Unknown => true,
+                    Some(h) if h.status == HealthStatus::Unhealthy => h
+                        .last_checked_epoch_ms
+                        .is_none_or(|checked| now_ms.saturating_sub(checked) >= stale_ms),
+                    Some(_) => false,
+                })
+                .cloned()
+                .collect()
+        };
+
+        if !targets.is_empty() {
+            let futures = targets.iter().map(|b| self.probe_backend(b));
+            let _ = join_all(futures).await;
+        }
+    }
+
+    /// Spawns a lightweight background task that probes all backends immediately and then every
+    /// `interval` until `shutdown_rx` becomes `true`.
+    pub fn spawn_health_prober(
+        self: &Arc<Self>,
+        interval: Duration,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        let router = Arc::clone(self);
+        let probe_interval = interval.max(Duration::from_millis(20));
+        tokio::spawn(async move {
+            // Immediate initial probe so health state is populated right after startup.
+            let _ = router.probe_all().await;
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(probe_interval) => {
+                        let _ = router.probe_all().await;
+                    }
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     /// Resolves a requested model name (or alias) into an ordered candidate chain.
     ///
     /// - Exact alias matches expand to `[primary, ...fallback]` or `[short/long_target, ...fallback]`.
@@ -337,6 +493,14 @@ impl SmartRouter {
             entry.status = status;
         }
     }
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -484,5 +648,87 @@ mod tests {
         let ordered_all_down = router.order_candidates_by_health(candidates);
         assert_eq!(ordered_all_down[0].backend.name, "primary");
         assert_eq!(ordered_all_down[1].backend.name, "fallback");
+    }
+
+    #[tokio::test]
+    async fn health_prober_runs_initial_probe_detects_shutdown_and_exits_cleanly() {
+        use crate::mock_server::{spawn_mock_server, MockServerConfig};
+
+        let mock = spawn_mock_server(MockServerConfig {
+            bind: "127.0.0.1:0".to_string(),
+            model: "probe-model".to_string(),
+            ttft_ms: 0,
+            tok_per_sec: 1000,
+            fail_every: 0,
+            emit_tool_call: false,
+            allow_lan: false,
+        })
+        .await
+        .expect("mock starts");
+
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port");
+        let closed_port = closed_listener.local_addr().expect("addr").port();
+        drop(closed_listener);
+
+        let backends = vec![
+            BackendConfig {
+                name: "live".to_string(),
+                base_url: mock.base_url(),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+            BackendConfig {
+                name: "dead".to_string(),
+                base_url: format!("http://127.0.0.1:{closed_port}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+        ];
+
+        let router = Arc::new(SmartRouter::new(
+            backends,
+            Vec::new(),
+            reqwest::Client::new(),
+        ));
+        let (tx, rx) = watch::channel(false);
+        let handle = router.spawn_health_prober(Duration::from_millis(40), rx);
+
+        // Wait for initial probe to settle.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if router.backend_status("live") == HealthStatus::Healthy
+                    && router.backend_status("dead") == HealthStatus::Unhealthy
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("initial probe marks live healthy and dead unhealthy");
+
+        let snap = router.health_snapshot();
+        assert!(snap[0].latency_ms.is_some());
+        assert_eq!(snap[1].latency_ms, None);
+
+        // Kill live backend and verify periodic probe detects outage.
+        mock.shutdown().await.expect("mock shutdown");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if router.backend_status("live") == HealthStatus::Unhealthy {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("periodic probe detects stopped backend");
+
+        // Clean shutdown stops the background task promptly.
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("prober exits promptly")
+            .expect("prober join ok");
     }
 }

@@ -23,6 +23,10 @@ use tokio::sync::{broadcast, oneshot};
 use crate::config::{BackendConfig, CacheMode, Config};
 use crate::error::{LlmtapError, Result};
 use crate::mock_server::RunningServer;
+use crate::router::{
+    compute_prompt_bytes, compute_prompt_chars, join_url, HealthStatus, SmartRouter,
+    DEFAULT_HEALTH_INTERVAL,
+};
 use crate::sse::{
     estimate_tokens_from_bytes, extract_non_streaming_tool_calls, select_primary_choice,
     AssembledToolCall, SseCollector,
@@ -88,6 +92,7 @@ pub struct ProxyState {
     pub config: Config,
     pub client: reqwest::Client,
     pub started_at: Instant,
+    router: Arc<SmartRouter>,
     storage: Storage,
     cache_mode: AtomicU8,
     runtime_cache_hits: AtomicU64,
@@ -104,11 +109,17 @@ impl ProxyState {
             .tcp_nodelay(true)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let router = Arc::new(SmartRouter::new(
+            config.backends.clone(),
+            config.routes.clone(),
+            client.clone(),
+        ));
         let (trace_tx, _) = broadcast::channel(TRACE_BROADCAST_CAPACITY);
         Self {
             config,
             client,
             started_at: Instant::now(),
+            router,
             storage,
             cache_mode: AtomicU8::new(initial_mode),
             runtime_cache_hits: AtomicU64::new(0),
@@ -117,6 +128,10 @@ impl ProxyState {
             recent_traces: RwLock::new(VecDeque::with_capacity(MAX_RECENT_TRACES)),
             trace_tx,
         }
+    }
+
+    pub fn router(&self) -> &Arc<SmartRouter> {
+        &self.router
     }
 
     pub fn new(config: Config) -> Result<Self> {
@@ -286,8 +301,9 @@ pub fn build_proxy_router(state: Arc<ProxyState>) -> Router {
         .with_state(state)
 }
 
-pub async fn spawn_proxy_server_with_state(
+pub async fn spawn_proxy_server_with_options(
     config: Config,
+    health_interval: Duration,
 ) -> Result<(RunningServer, Arc<ProxyState>)> {
     let addr = config.validate()?;
     let storage = Storage::open(&config.cache.db_path).await?;
@@ -296,17 +312,31 @@ pub async fn spawn_proxy_server_with_state(
     let state = Arc::new(ProxyState::new_with_storage(config, storage));
     let router = build_proxy_router(Arc::clone(&state));
 
+    let (probe_tx, probe_rx) = tokio::sync::watch::channel(false);
+    let prober_handle = state
+        .router()
+        .spawn_health_prober(health_interval, probe_rx);
+
     let (tx, rx) = oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
-        axum::serve(listener, router)
+        let res = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 let _ = rx.await;
             })
             .await
-            .map_err(|err| LlmtapError::Internal(format!("proxy server error: {err}")))
+            .map_err(|err| LlmtapError::Internal(format!("proxy server error: {err}")));
+        let _ = probe_tx.send(true);
+        let _ = prober_handle.await;
+        res
     });
 
     Ok((RunningServer::new(local_addr, tx, handle), state))
+}
+
+pub async fn spawn_proxy_server_with_state(
+    config: Config,
+) -> Result<(RunningServer, Arc<ProxyState>)> {
+    spawn_proxy_server_with_options(config, DEFAULT_HEALTH_INTERVAL).await
 }
 
 pub async fn spawn_proxy_server(config: Config) -> Result<RunningServer> {
@@ -1166,6 +1196,9 @@ async fn models_handler(State(state): State<Arc<ProxyState>>) -> impl IntoRespon
 
     let probe_timeout = Duration::from_secs(2);
     for backend in &state.config.backends {
+        if state.router.backend_status(&backend.name) == HealthStatus::Unhealthy {
+            continue;
+        }
         let url = join_url(&backend.base_url, "/v1/models");
         let Ok(resp) = state.client.get(&url).timeout(probe_timeout).send().await else {
             continue;
@@ -1194,26 +1227,24 @@ async fn models_handler(State(state): State<Arc<ProxyState>>) -> impl IntoRespon
 }
 
 async fn healthz_handler(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
-    let probe_timeout = Duration::from_secs(2);
-    let mut backend_statuses = Vec::with_capacity(state.config.backends.len());
-
-    for backend in &state.config.backends {
-        let url = join_url(&backend.base_url, &backend.health_path);
-        let start = Instant::now();
-        let (healthy, latency_ms) = match state.client.get(&url).timeout(probe_timeout).send().await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                (true, Some(start.elapsed().as_millis() as u64))
-            }
-            _ => (false, None),
-        };
-        backend_statuses.push(json!({
-            "name": backend.name,
-            "base_url": backend.base_url,
-            "healthy": healthy,
-            "latency_ms": latency_ms
-        }));
-    }
+    state
+        .router
+        .probe_unhealthy_or_unknown(Duration::from_millis(200))
+        .await;
+    let backend_statuses: Vec<Value> = state
+        .router
+        .health_snapshot()
+        .into_iter()
+        .map(|h| {
+            json!({
+                "name": h.name,
+                "base_url": h.base_url,
+                "status": h.status.as_str(),
+                "healthy": h.is_healthy(),
+                "latency_ms": h.latency_ms
+            })
+        })
+        .collect();
 
     let cache_stats = state.storage.cache_stats().await.unwrap_or_default();
 
@@ -1243,109 +1274,9 @@ fn is_event_stream_content_type(ct: Option<&HeaderValue>) -> bool {
         .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"))
 }
 
-fn join_url(base_url: &str, path: &str) -> String {
-    let base = base_url.trim_end_matches('/');
-    let suffix = path.trim_start_matches('/');
-    format!("{base}/{suffix}")
-}
-
 fn insert_header_safe(headers: &mut axum::http::HeaderMap, name: &'static str, value: &str) {
     if let Ok(header_value) = HeaderValue::from_str(value) {
         headers.insert(name, header_value);
-    }
-}
-
-fn compute_prompt_chars(payload: &Value) -> usize {
-    if let Some(messages) = payload.get("messages").and_then(Value::as_array) {
-        return messages.iter().map(message_value_chars).sum();
-    }
-    if let Some(prompt) = payload.get("prompt") {
-        return match prompt {
-            Value::String(s) => s.chars().count(),
-            Value::Array(items) => items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.chars().count())
-                .sum(),
-            _ => 0,
-        };
-    }
-    if let Some(input) = payload.get("input") {
-        return match input {
-            Value::String(s) => s.chars().count(),
-            Value::Array(items) => items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.chars().count())
-                .sum(),
-            _ => 0,
-        };
-    }
-    0
-}
-
-fn compute_prompt_bytes(payload: &Value) -> usize {
-    if let Some(messages) = payload.get("messages").and_then(Value::as_array) {
-        return messages.iter().map(message_value_bytes).sum();
-    }
-    if let Some(prompt) = payload.get("prompt") {
-        return match prompt {
-            Value::String(s) => s.len(),
-            Value::Array(items) => items.iter().filter_map(Value::as_str).map(str::len).sum(),
-            _ => 0,
-        };
-    }
-    if let Some(input) = payload.get("input") {
-        return match input {
-            Value::String(s) => s.len(),
-            Value::Array(items) => items.iter().filter_map(Value::as_str).map(str::len).sum(),
-            _ => 0,
-        };
-    }
-    0
-}
-
-fn message_value_chars(message: &Value) -> usize {
-    let content = message.get("content").map(content_value_chars).unwrap_or(0);
-    let tool_calls = message
-        .get("tool_calls")
-        .and_then(|tc| serde_json::to_string(tc).ok())
-        .map(|s| s.chars().count())
-        .unwrap_or(0);
-    content + tool_calls
-}
-
-fn message_value_bytes(message: &Value) -> usize {
-    let content = message.get("content").map(content_value_bytes).unwrap_or(0);
-    let tool_calls = message
-        .get("tool_calls")
-        .and_then(|tc| serde_json::to_string(tc).ok())
-        .map(|s| s.len())
-        .unwrap_or(0);
-    content + tool_calls
-}
-
-fn content_value_chars(value: &Value) -> usize {
-    match value {
-        Value::String(s) => s.chars().count(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .map(|t| t.chars().count())
-            .sum(),
-        _ => 0,
-    }
-}
-
-fn content_value_bytes(value: &Value) -> usize {
-    match value {
-        Value::String(s) => s.len(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .map(str::len)
-            .sum(),
-        _ => 0,
     }
 }
 

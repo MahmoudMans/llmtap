@@ -856,43 +856,57 @@ async fn streaming_mid_stream_upstream_tcp_reset_commits_partial_trace_and_error
     let upstream_addr = listener.local_addr().expect("upstream addr");
 
     let upstream_task = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accept connection");
-        let mut req_buf = [0u8; 4096];
-        let _ = socket.read(&mut req_buf).await;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 4096];
+            let n = socket.read(&mut req_buf).await.unwrap_or(0);
+            let req_head = String::from_utf8_lossy(&req_buf[..n]);
+            if req_head.starts_with("GET /health ") {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}",
+                    )
+                    .await;
+                continue;
+            }
 
-        let headers = concat!(
-            "HTTP/1.1 200 OK\r\n",
-            "Content-Type: text/event-stream; charset=utf-8\r\n",
-            "Transfer-Encoding: chunked\r\n",
-            "\r\n"
-        );
-        socket
-            .write_all(headers.as_bytes())
-            .await
-            .expect("write headers");
+            let headers = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream; charset=utf-8\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "\r\n"
+            );
+            socket
+                .write_all(headers.as_bytes())
+                .await
+                .expect("write headers");
 
-        let chunk1 =
-            "data: {\"id\":\"rst-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n";
-        let frame1 = format!("{:x}\r\n{chunk1}\r\n", chunk1.len());
-        socket
-            .write_all(frame1.as_bytes())
-            .await
-            .expect("write chunk 1");
-        socket.flush().await.expect("flush 1");
+            let chunk1 =
+                "data: {\"id\":\"rst-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n";
+            let frame1 = format!("{:x}\r\n{chunk1}\r\n", chunk1.len());
+            socket
+                .write_all(frame1.as_bytes())
+                .await
+                .expect("write chunk 1");
+            socket.flush().await.expect("flush 1");
 
-        tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
 
-        let chunk2 =
-            "data: {\"id\":\"rst-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" partial\"}}]}\n\n";
-        let frame2 = format!("{:x}\r\n{chunk2}\r\n", chunk2.len());
-        socket
-            .write_all(frame2.as_bytes())
-            .await
-            .expect("write chunk 2");
-        socket.flush().await.expect("flush 2");
+            let chunk2 =
+                "data: {\"id\":\"rst-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" partial\"}}]}\n\n";
+            let frame2 = format!("{:x}\r\n{chunk2}\r\n", chunk2.len());
+            socket
+                .write_all(frame2.as_bytes())
+                .await
+                .expect("write chunk 2");
+            socket.flush().await.expect("flush 2");
 
-        // Abruptly close socket WITHOUT writing chunked EOF terminator `0\r\n\r\n`.
-        drop(socket);
+            // Abruptly close socket WITHOUT writing chunked EOF terminator `0\r\n\r\n`.
+            drop(socket);
+            break;
+        }
     });
 
     let (proxy, state) = spawn_proxy_server_with_state(build_streaming_test_config(

@@ -11,12 +11,12 @@ pub use config::{BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, Rou
 pub use error::{LlmtapError, Result};
 pub use mock_server::{run_mock_server, spawn_mock_server, MockServerConfig, RunningServer};
 pub use proxy::{
-    build_proxy_router, run_proxy_server, spawn_proxy_server, spawn_proxy_server_with_state,
-    CompletedTrace, ProxyState,
+    build_proxy_router, run_proxy_server, spawn_proxy_server, spawn_proxy_server_with_options,
+    spawn_proxy_server_with_state, CompletedTrace, ProxyState,
 };
 pub use router::{
     compute_prompt_bytes, compute_prompt_chars, join_url, BackendHealth, HealthStatus,
-    ResolvedCandidate, SmartRouter,
+    ResolvedCandidate, SmartRouter, DEFAULT_HEALTH_INTERVAL,
 };
 pub use sse::{
     compute_percentile, estimate_tokens_from_bytes, extract_non_streaming_tool_calls,
