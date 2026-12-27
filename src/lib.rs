@@ -17,4 +17,8 @@ pub use sse::{
     compute_percentile, estimate_tokens_from_bytes, extract_non_streaming_tool_calls,
     AssembledToolCall, AssembledToolFunction, SseCollector, SseEvent, SseParser, SseSummary,
 };
-pub use storage::{Storage, StoredTrace, TraceQuery};
+pub use storage::{
+    canonical_json_string, compute_cache_key, evaluate_cache_policy, CacheDecision, CacheEntry,
+    CacheStats, CachedResponseMeta, Storage, StoredTrace, TraceQuery, HEADER_CACHE_BYPASS,
+    HEADER_CACHE_FORCE,
+};

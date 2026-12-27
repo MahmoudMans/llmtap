@@ -1,13 +1,217 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::http::HeaderMap;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
+use crate::config::CacheMode;
 use crate::error::{LlmtapError, Result};
 use crate::proxy::CompletedTrace;
+
+pub const HEADER_CACHE_FORCE: &str = "x-llmtap-cache-force";
+pub const HEADER_CACHE_BYPASS: &str = "x-llmtap-cache-bypass";
+
+const CACHE_KEY_FIELDS: &[&str] = &[
+    "messages",
+    "prompt",
+    "input",
+    "tools",
+    "tool_choice",
+    "response_format",
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+    "top_p",
+    "seed",
+    "stop",
+    "stream_options",
+];
+
+/// Decision produced by evaluating the active cache mode and per-request headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheDecision {
+    UseCache,
+    Bypass { header: &'static str },
+}
+
+/// Metadata stored alongside cached response bytes in `cache.response_headers_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedResponseMeta {
+    pub content_type: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub usage_estimated: bool,
+    pub assembled_text: String,
+    pub tool_calls_json: Option<String>,
+    pub has_tool_calls: bool,
+}
+
+/// Cached entry matching the `cache` SQLite table schema in `SPEC.md` Section 4.3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheEntry {
+    pub cache_key: String,
+    pub model: String,
+    pub is_stream: bool,
+    pub response_headers_json: String,
+    pub payload_blob: Vec<u8>,
+    pub created_at: i64,
+    pub last_hit_at: i64,
+    pub hit_count: u64,
+}
+
+/// Aggregate cache and database statistics returned by `Storage::cache_stats`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheStats {
+    pub entries: u64,
+    pub stream_entries: u64,
+    pub total_hits: u64,
+    pub total_bytes: u64,
+    pub trace_count: u64,
+    pub db_size_bytes: u64,
+}
+
+/// Recursively serializes a JSON value with lexicographically sorted object keys and normalized
+/// integral numbers (`0.0` / `-0.0` -> `0`).
+pub fn canonical_json_string(value: &Value) -> String {
+    let mut out = String::new();
+    write_canonical_json(value, &mut out);
+    out
+}
+
+fn write_canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                out.push_str(&i.to_string());
+            } else if let Some(u) = num.as_u64() {
+                out.push_str(&u.to_string());
+            } else if let Some(f) = num.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64
+                {
+                    let normalized = if f == 0.0 { 0i64 } else { f as i64 };
+                    out.push_str(&normalized.to_string());
+                } else {
+                    out.push_str(&num.to_string());
+                }
+            } else {
+                out.push_str(&num.to_string());
+            }
+        }
+        Value::String(s) => {
+            if let Ok(encoded) = serde_json::to_string(s) {
+                out.push_str(&encoded);
+            } else {
+                out.push_str("\"\"");
+            }
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            out.push('{');
+            for (idx, (key, val)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Ok(encoded_key) = serde_json::to_string(key) {
+                    out.push_str(&encoded_key);
+                } else {
+                    out.push_str("\"\"");
+                }
+                out.push(':');
+                write_canonical_json(val, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Computes the deterministic SHA-256 cache key specified in `SPEC.md` Section 4.3:
+/// `SHA-256(backend_or_alias || "\0" || resolved_model || "\0" || is_stream || "\0" || canonical_sorted_json(subset))`.
+pub fn compute_cache_key(
+    backend_or_alias: &str,
+    resolved_model: &str,
+    is_stream: bool,
+    payload: &Value,
+) -> String {
+    let mut subset = Map::new();
+    if let Some(obj) = payload.as_object() {
+        for &field in CACHE_KEY_FIELDS {
+            if let Some(val) = obj.get(field) {
+                subset.insert(field.to_string(), val.clone());
+            }
+        }
+    }
+    let canonical = canonical_json_string(&Value::Object(subset));
+
+    let mut hasher = Sha256::new();
+    hasher.update(backend_or_alias.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(resolved_model.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(if is_stream {
+        b"true".as_slice()
+    } else {
+        b"false".as_slice()
+    });
+    hasher.update(b"\0");
+    hasher.update(canonical.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn header_is_truthy(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            let trimmed = raw.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+}
+
+/// Evaluates whether a request is eligible for cache lookup/write under `mode` and inbound headers.
+pub fn evaluate_cache_policy(
+    mode: CacheMode,
+    payload: &Value,
+    headers: &HeaderMap,
+) -> CacheDecision {
+    if mode == CacheMode::Off || header_is_truthy(headers, HEADER_CACHE_BYPASS) {
+        return CacheDecision::Bypass { header: "BYPASS" };
+    }
+
+    if mode == CacheMode::All {
+        return CacheDecision::UseCache;
+    }
+
+    let forced = header_is_truthy(headers, HEADER_CACHE_FORCE);
+    let zero_temp = payload
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .is_some_and(|t| t == 0.0);
+    let has_seed = payload.get("seed").is_some_and(|s| !s.is_null());
+
+    if forced || zero_temp || has_seed {
+        CacheDecision::UseCache
+    } else {
+        CacheDecision::Bypass { header: "MISS" }
+    }
+}
 
 /// Full 22-column trace record matching the `traces` SQLite schema in `SPEC.md` Section 4.3.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -362,6 +566,194 @@ impl Storage {
         })
         .await
     }
+
+    /// Looks up a cached entry by key, enforcing `ttl_secs` expiry and updating `last_hit_at` /
+    /// `hit_count` atomically on a hit.
+    pub async fn cache_get(&self, cache_key: &str, ttl_secs: u64) -> Result<Option<CacheEntry>> {
+        let key = cache_key.to_string();
+        let now_us = self.next_timestamp_us();
+        let ttl_us = secs_to_micros_clamped(ttl_secs);
+
+        self.run_blocking(move |conn| {
+            let entry = conn
+                .query_row(
+                    "SELECT cache_key, model, is_stream, response_headers_json, payload_blob,
+                            created_at, last_hit_at, hit_count
+                     FROM cache WHERE cache_key = ?1",
+                    params![key],
+                    row_to_cache_entry,
+                )
+                .optional()
+                .map_err(|err| LlmtapError::Storage(format!("failed to query cache: {err}")))?;
+
+            let Some(mut entry) = entry else {
+                return Ok(None);
+            };
+
+            if ttl_secs == 0 || now_us.saturating_sub(entry.created_at) >= ttl_us {
+                conn.execute(
+                    "DELETE FROM cache WHERE cache_key = ?1",
+                    params![entry.cache_key],
+                )
+                .map_err(|err| {
+                    LlmtapError::Storage(format!("failed to delete expired cache row: {err}"))
+                })?;
+                return Ok(None);
+            }
+
+            conn.execute(
+                "UPDATE cache SET last_hit_at = ?1, hit_count = hit_count + 1 WHERE cache_key = ?2",
+                params![now_us, entry.cache_key],
+            )
+            .map_err(|err| {
+                LlmtapError::Storage(format!("failed to update cache hit stats: {err}"))
+            })?;
+            entry.last_hit_at = now_us;
+            entry.hit_count = entry.hit_count.saturating_add(1);
+            Ok(Some(entry))
+        })
+        .await
+    }
+
+    /// Inserts or replaces a cache entry, purges expired rows, and evicts least-recently-hit rows
+    /// (`last_hit_at ASC`) when total entries exceed `max_entries`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cache_put(
+        &self,
+        cache_key: String,
+        model: String,
+        is_stream: bool,
+        response_headers_json: String,
+        payload_blob: Vec<u8>,
+        max_entries: usize,
+        ttl_secs: u64,
+    ) -> Result<()> {
+        if max_entries == 0 || ttl_secs == 0 {
+            return Ok(());
+        }
+        let now_us = self.next_timestamp_us();
+        let ttl_us = secs_to_micros_clamped(ttl_secs);
+
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|err| LlmtapError::Storage(format!("failed to begin cache tx: {err}")))?;
+
+            let expired_cutoff = now_us.saturating_sub(ttl_us);
+            tx.execute(
+                "DELETE FROM cache WHERE created_at <= ?1",
+                params![expired_cutoff],
+            )
+            .map_err(|err| LlmtapError::Storage(format!("failed to purge expired cache: {err}")))?;
+
+            tx.execute(
+                "INSERT OR REPLACE INTO cache (
+                     cache_key, model, is_stream, response_headers_json, payload_blob,
+                     created_at, last_hit_at, hit_count
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0)",
+                params![
+                    cache_key,
+                    model,
+                    i64::from(is_stream),
+                    response_headers_json,
+                    payload_blob,
+                    now_us,
+                ],
+            )
+            .map_err(|err| LlmtapError::Storage(format!("failed to insert cache entry: {err}")))?;
+
+            let count: i64 = tx
+                .query_row("SELECT COUNT(*) FROM cache", [], |row| row.get(0))
+                .map_err(|err| {
+                    LlmtapError::Storage(format!("failed to count cache rows: {err}"))
+                })?;
+            let max_i64 = i64::try_from(max_entries).unwrap_or(i64::MAX);
+            if count > max_i64 {
+                let to_evict = count - max_i64;
+                tx.execute(
+                    "DELETE FROM cache
+                     WHERE cache_key IN (
+                         SELECT cache_key FROM cache
+                         ORDER BY last_hit_at ASC, created_at ASC, rowid ASC
+                         LIMIT ?1
+                     )",
+                    params![to_evict],
+                )
+                .map_err(|err| {
+                    LlmtapError::Storage(format!("failed to evict LRU cache rows: {err}"))
+                })?;
+            }
+
+            tx.commit()
+                .map_err(|err| LlmtapError::Storage(format!("failed to commit cache tx: {err}")))?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Aggregates cache and trace statistics directly from SQLite.
+    pub async fn cache_stats(&self) -> Result<CacheStats> {
+        let db_path = self.path.clone();
+        self.run_blocking(move |conn| {
+            let (entries, stream_entries, total_hits, total_bytes): (i64, i64, i64, i64) = conn
+                .query_row(
+                    "SELECT
+                         COUNT(*),
+                         COALESCE(SUM(CASE WHEN is_stream != 0 THEN 1 ELSE 0 END), 0),
+                         COALESCE(SUM(hit_count), 0),
+                         COALESCE(SUM(LENGTH(payload_blob)), 0)
+                     FROM cache",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .map_err(|err| {
+                    LlmtapError::Storage(format!("failed to read cache stats: {err}"))
+                })?;
+
+            let trace_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM traces", [], |row| row.get(0))
+                .map_err(|err| LlmtapError::Storage(format!("failed to count traces: {err}")))?;
+
+            let db_size_bytes = if db_path == Path::new(":memory:") {
+                0
+            } else {
+                std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0)
+            };
+
+            Ok(CacheStats {
+                entries: u64::try_from(entries).unwrap_or(0),
+                stream_entries: u64::try_from(stream_entries).unwrap_or(0),
+                total_hits: u64::try_from(total_hits).unwrap_or(0),
+                total_bytes: u64::try_from(total_bytes).unwrap_or(0),
+                trace_count: u64::try_from(trace_count).unwrap_or(0),
+                db_size_bytes,
+            })
+        })
+        .await
+    }
+
+    /// Deletes all cache entries (when `older_than_days` is `None`) or entries created at or before
+    /// `now - older_than_days * 86_400s`. Returns the number of deleted entries.
+    pub async fn cache_clear(&self, older_than_days: Option<u64>) -> Result<u64> {
+        let now_us = self.next_timestamp_us();
+        self.run_blocking(move |conn| {
+            let deleted = match older_than_days {
+                None => conn.execute("DELETE FROM cache", []),
+                Some(days) => {
+                    let window_secs = days.saturating_mul(86_400);
+                    let window_us = secs_to_micros_clamped(window_secs);
+                    let cutoff_us = now_us.saturating_sub(window_us);
+                    conn.execute(
+                        "DELETE FROM cache WHERE created_at <= ?1",
+                        params![cutoff_us],
+                    )
+                }
+            }
+            .map_err(|err| LlmtapError::Storage(format!("failed to clear cache: {err}")))?;
+            Ok(deleted as u64)
+        })
+        .await
+    }
 }
 
 fn row_to_stored_trace(row: &Row<'_>) -> rusqlite::Result<StoredTrace> {
@@ -393,6 +785,24 @@ fn row_to_stored_trace(row: &Row<'_>) -> rusqlite::Result<StoredTrace> {
         tool_calls_json: row.get(20)?,
         error_msg: row.get(21)?,
     })
+}
+
+fn row_to_cache_entry(row: &Row<'_>) -> rusqlite::Result<CacheEntry> {
+    let hit_count_i64: i64 = row.get(7)?;
+    Ok(CacheEntry {
+        cache_key: row.get(0)?,
+        model: row.get(1)?,
+        is_stream: row.get::<_, i64>(2)? != 0,
+        response_headers_json: row.get(3)?,
+        payload_blob: row.get(4)?,
+        created_at: row.get(5)?,
+        last_hit_at: row.get(6)?,
+        hit_count: u64::try_from(hit_count_i64).unwrap_or(0),
+    })
+}
+
+fn secs_to_micros_clamped(secs: u64) -> i64 {
+    i64::try_from(secs.saturating_mul(1_000_000)).unwrap_or(i64::MAX)
 }
 
 fn current_unix_micros() -> i64 {
@@ -527,5 +937,199 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(listed.len(), 20);
+    }
+
+    #[test]
+    fn canonical_json_and_cache_key_ignore_key_order_and_normalize_zero() {
+        let a: Value = serde_json::from_str(
+            r#"{"temperature": 0.0, "model": "alias-a", "messages": [{"content": "hi", "role": "user"}], "tools": [{"function": {"parameters": {"b": 2, "a": 1}, "name": "fn"}, "type": "function"}]}"#,
+        )
+        .expect("json a");
+        let b: Value = serde_json::from_str(
+            r#"{"tools": [{"type": "function", "function": {"name": "fn", "parameters": {"a": 1, "b": 2}}}], "messages": [{"role": "user", "content": "hi"}], "model": "alias-b", "temperature": 0}"#,
+        )
+        .expect("json b");
+
+        assert_eq!(
+            compute_cache_key("mock", "qwen2.5:1.5b", false, &a),
+            compute_cache_key("mock", "qwen2.5:1.5b", false, &b),
+        );
+        // Changing stream flag, backend, model, or seed must produce distinct keys.
+        assert_ne!(
+            compute_cache_key("mock", "qwen2.5:1.5b", false, &a),
+            compute_cache_key("mock", "qwen2.5:1.5b", true, &a),
+        );
+        assert_ne!(
+            compute_cache_key("mock", "qwen2.5:1.5b", false, &a),
+            compute_cache_key("other", "qwen2.5:1.5b", false, &a),
+        );
+        assert_ne!(
+            compute_cache_key("mock", "qwen2.5:1.5b", false, &a),
+            compute_cache_key("mock", "qwen2.5:7b", false, &a),
+        );
+        let c: Value = serde_json::from_str(r#"{"temperature": 0.0, "seed": 42, "messages": []}"#)
+            .expect("json c");
+        assert_ne!(
+            compute_cache_key("mock", "qwen2.5:1.5b", false, &a),
+            compute_cache_key("mock", "qwen2.5:1.5b", false, &c),
+        );
+    }
+
+    #[test]
+    fn cache_policy_matrix_respects_modes_temperature_seed_and_headers() {
+        let mut empty = HeaderMap::new();
+        let zero_temp: Value = serde_json::json!({"temperature": 0.0});
+        let high_temp: Value = serde_json::json!({"temperature": 0.9});
+        let seeded: Value = serde_json::json!({"temperature": 0.9, "seed": 7});
+
+        assert_eq!(
+            evaluate_cache_policy(CacheMode::Deterministic, &zero_temp, &empty),
+            CacheDecision::UseCache
+        );
+        assert_eq!(
+            evaluate_cache_policy(CacheMode::Deterministic, &seeded, &empty),
+            CacheDecision::UseCache
+        );
+        assert_eq!(
+            evaluate_cache_policy(CacheMode::Deterministic, &high_temp, &empty),
+            CacheDecision::Bypass { header: "MISS" }
+        );
+        assert_eq!(
+            evaluate_cache_policy(CacheMode::All, &high_temp, &empty),
+            CacheDecision::UseCache
+        );
+        assert_eq!(
+            evaluate_cache_policy(CacheMode::Off, &zero_temp, &empty),
+            CacheDecision::Bypass { header: "BYPASS" }
+        );
+
+        empty.insert(HEADER_CACHE_FORCE, "1".parse().expect("header"));
+        assert_eq!(
+            evaluate_cache_policy(CacheMode::Deterministic, &high_temp, &empty),
+            CacheDecision::UseCache
+        );
+        assert_eq!(
+            evaluate_cache_policy(CacheMode::Off, &high_temp, &empty),
+            CacheDecision::Bypass { header: "BYPASS" }
+        );
+
+        empty.insert(HEADER_CACHE_BYPASS, "1".parse().expect("header"));
+        assert_eq!(
+            evaluate_cache_policy(CacheMode::All, &zero_temp, &empty),
+            CacheDecision::Bypass { header: "BYPASS" }
+        );
+        assert_eq!(
+            evaluate_cache_policy(CacheMode::Deterministic, &zero_temp, &empty),
+            CacheDecision::Bypass { header: "BYPASS" }
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_ttl_lru_eviction_stats_and_clear_work_correctly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(dir.path().join("cache.db"))
+            .await
+            .expect("open storage");
+
+        // Insert A, B -> hit A -> insert C with max_entries=2 => evicts B, keeps A & C.
+        storage
+            .cache_put(
+                "k-a".into(),
+                "m1".into(),
+                false,
+                "{}".into(),
+                b"aaa".to_vec(),
+                2,
+                3600,
+            )
+            .await
+            .expect("put a");
+        storage
+            .cache_put(
+                "k-b".into(),
+                "m1".into(),
+                true,
+                "{}".into(),
+                b"bbbb".to_vec(),
+                2,
+                3600,
+            )
+            .await
+            .expect("put b");
+
+        let hit_a = storage
+            .cache_get("k-a", 3600)
+            .await
+            .expect("get a")
+            .expect("hit a");
+        assert_eq!(hit_a.hit_count, 1);
+        assert_eq!(hit_a.payload_blob, b"aaa");
+
+        storage
+            .cache_put(
+                "k-c".into(),
+                "m1".into(),
+                false,
+                "{}".into(),
+                b"ccccc".to_vec(),
+                2,
+                3600,
+            )
+            .await
+            .expect("put c");
+
+        assert!(storage
+            .cache_get("k-b", 3600)
+            .await
+            .expect("get b")
+            .is_none());
+        assert!(storage
+            .cache_get("k-a", 3600)
+            .await
+            .expect("get a")
+            .is_some());
+        assert!(storage
+            .cache_get("k-c", 3600)
+            .await
+            .expect("get c")
+            .is_some());
+
+        let stats = storage.cache_stats().await.expect("stats");
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.total_hits, 3);
+        assert_eq!(stats.total_bytes, 8);
+
+        // Backdate k-a by 10 days and clear older than 7 days.
+        let ten_days_us = 10i64 * 86_400 * 1_000_000;
+        storage
+            .run_blocking(move |conn| {
+                conn.execute(
+                    "UPDATE cache SET created_at = created_at - ?1 WHERE cache_key = 'k-a'",
+                    params![ten_days_us],
+                )
+                .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .expect("backdate k-a");
+
+        // Confirm TTL expiry drops k-a on read when ttl is 1 hour.
+        let cleared_old = storage.cache_clear(Some(7)).await.expect("clear old");
+        assert_eq!(cleared_old, 1);
+        assert!(storage
+            .cache_get("k-a", 3600)
+            .await
+            .expect("get a")
+            .is_none());
+        assert!(storage
+            .cache_get("k-c", 3600)
+            .await
+            .expect("get c")
+            .is_some());
+
+        let cleared_all = storage.cache_clear(None).await.expect("clear all");
+        assert_eq!(cleared_all, 1);
+        let after = storage.cache_stats().await.expect("stats after");
+        assert_eq!(after.entries, 0);
     }
 }
