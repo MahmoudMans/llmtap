@@ -4,6 +4,11 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Maximum buffered length for a single unterminated SSE line (4 MiB).
+pub const DEFAULT_MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum buffered length for a multi-line SSE `data:` event (4 MiB).
+pub const DEFAULT_MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Single incremental event parsed from an OpenAI-compatible Server-Sent Events stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SseEvent {
@@ -15,24 +20,44 @@ pub enum SseEvent {
     Malformed(String),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SseLineState {
     data_buf: String,
     has_data: bool,
+    discarding_event: bool,
+    max_event_bytes: usize,
     first_line: bool,
     done: bool,
     malformed_count: usize,
 }
 
 impl SseLineState {
-    fn new() -> Self {
+    fn with_max_event_bytes(max_event_bytes: usize) -> Self {
         Self {
             data_buf: String::new(),
             has_data: false,
+            discarding_event: false,
+            max_event_bytes: max_event_bytes.max(1),
             first_line: true,
             done: false,
             malformed_count: 0,
         }
+    }
+
+    fn record_oversized_line(&mut self, events: &mut Vec<SseEvent>) {
+        if self.done {
+            return;
+        }
+        self.first_line = false;
+        if self.has_data {
+            self.data_buf.clear();
+            self.has_data = false;
+            self.discarding_event = true;
+        }
+        self.malformed_count += 1;
+        events.push(SseEvent::Malformed(
+            "SSE line exceeded maximum buffer size".to_string(),
+        ));
     }
 
     fn process_line(&mut self, raw_line: &[u8], events: &mut Vec<SseEvent>) {
@@ -48,6 +73,10 @@ impl SseLineState {
         }
 
         if line.is_empty() {
+            if self.discarding_event {
+                self.discarding_event = false;
+                return;
+            }
             self.flush_data_buf(events);
             return;
         }
@@ -69,23 +98,54 @@ impl SseLineState {
 
         let trimmed = value.trim();
         if trimmed == "[DONE]" {
+            self.discarding_event = false;
             self.flush_data_buf(events);
             self.done = true;
             events.push(SseEvent::Done);
             return;
         }
 
+        if self.discarding_event {
+            return;
+        }
+
         if !self.has_data {
-            if !trimmed.is_empty() {
-                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-                    events.push(SseEvent::Json(parsed));
-                    return;
-                }
+            // Empty `data:` keepalive lines carry no JSON payload and must not poison
+            // subsequent standalone `data: {...}` lines if no blank separator follows.
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                events.push(SseEvent::Json(parsed));
+                return;
+            }
+            if value.len() > self.max_event_bytes {
+                self.discarding_event = true;
+                self.malformed_count += 1;
+                events.push(SseEvent::Malformed(
+                    "SSE event exceeded maximum buffer size".to_string(),
+                ));
+                return;
             }
             self.data_buf.clear();
             self.data_buf.push_str(value);
             self.has_data = true;
         } else {
+            let needed = self
+                .data_buf
+                .len()
+                .saturating_add(1)
+                .saturating_add(value.len());
+            if needed > self.max_event_bytes {
+                self.data_buf.clear();
+                self.has_data = false;
+                self.discarding_event = true;
+                self.malformed_count += 1;
+                events.push(SseEvent::Malformed(
+                    "SSE event exceeded maximum buffer size".to_string(),
+                ));
+                return;
+            }
             self.data_buf.push('\n');
             self.data_buf.push_str(value);
         }
@@ -119,10 +179,14 @@ impl SseLineState {
 /// Incremental byte- and line-buffered SSE parser resilient to arbitrary TCP chunk boundaries.
 ///
 /// Buffers raw bytes until an ASCII line terminator (`\r\n`, `\n`, or bare `\r`) so multi-byte
-/// UTF-8 sequences split across chunks are never corrupted.
+/// UTF-8 sequences split across chunks are never corrupted, with hard memory bounds on
+/// unterminated lines and multi-line events.
 #[derive(Debug)]
 pub struct SseParser {
     pending: Vec<u8>,
+    max_line_bytes: usize,
+    discarding_line: bool,
+    skip_next_lf: bool,
     state: SseLineState,
 }
 
@@ -134,9 +198,17 @@ impl Default for SseParser {
 
 impl SseParser {
     pub fn new() -> Self {
+        Self::with_limits(DEFAULT_MAX_SSE_LINE_BYTES, DEFAULT_MAX_SSE_EVENT_BYTES)
+    }
+
+    /// Creates a parser with explicit maximum line and multi-line event buffer sizes (in bytes).
+    pub fn with_limits(max_line_bytes: usize, max_event_bytes: usize) -> Self {
         Self {
             pending: Vec::new(),
-            state: SseLineState::new(),
+            max_line_bytes: max_line_bytes.max(1),
+            discarding_line: false,
+            skip_next_lf: false,
+            state: SseLineState::with_max_event_bytes(max_event_bytes),
         }
     }
 
@@ -158,70 +230,107 @@ impl SseParser {
             return events;
         }
 
-        self.pending.extend_from_slice(chunk);
-
-        let mut cursor = 0usize;
-        while cursor < self.pending.len() {
-            let slice = &self.pending[cursor..];
-            let Some(rel_pos) = slice.iter().position(|&b| b == b'\n' || b == b'\r') else {
-                break;
-            };
-            let abs_pos = cursor + rel_pos;
-            if self.pending[abs_pos] == b'\r' {
-                if abs_pos + 1 >= self.pending.len() {
-                    // Trailing CR at chunk boundary: defer until next byte arrives so CRLF is
-                    // never misread as two line breaks.
-                    break;
-                }
-                let next_cursor = if self.pending[abs_pos + 1] == b'\n' {
-                    abs_pos + 2
-                } else {
-                    abs_pos + 1
-                };
-                self.state
-                    .process_line(&self.pending[cursor..abs_pos], &mut events);
-                cursor = next_cursor;
-            } else {
-                self.state
-                    .process_line(&self.pending[cursor..abs_pos], &mut events);
-                cursor = abs_pos + 1;
-            }
-
-            if self.state.done {
-                self.pending.clear();
-                return events;
+        let mut rest = chunk;
+        if self.skip_next_lf {
+            self.skip_next_lf = false;
+            if rest.first() == Some(&b'\n') {
+                rest = &rest[1..];
             }
         }
 
-        if cursor > 0 {
-            if cursor >= self.pending.len() {
-                self.pending.clear();
-            } else {
-                self.pending.drain(..cursor);
+        while !rest.is_empty() && !self.state.done {
+            if self.discarding_line {
+                match rest.iter().position(|&b| b == b'\n' || b == b'\r') {
+                    None => return events,
+                    Some(pos) => {
+                        self.discarding_line = false;
+                        rest = self.advance_past_newline(rest, pos);
+                    }
+                }
+                continue;
             }
+
+            match rest.iter().position(|&b| b == b'\n' || b == b'\r') {
+                Some(pos) => {
+                    let total_len = self.pending.len().saturating_add(pos);
+                    if total_len > self.max_line_bytes {
+                        self.pending.clear();
+                        self.state.record_oversized_line(&mut events);
+                    } else if self.pending.is_empty() {
+                        self.state.process_line(&rest[..pos], &mut events);
+                    } else {
+                        self.pending.extend_from_slice(&rest[..pos]);
+                        let line = std::mem::take(&mut self.pending);
+                        self.state.process_line(&line, &mut events);
+                    }
+                    rest = self.advance_past_newline(rest, pos);
+                }
+                None => {
+                    let total_len = self.pending.len().saturating_add(rest.len());
+                    if total_len > self.max_line_bytes {
+                        self.pending.clear();
+                        self.discarding_line = true;
+                        self.state.record_oversized_line(&mut events);
+                    } else {
+                        self.pending.extend_from_slice(rest);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if self.state.done {
+            self.pending.clear();
+            self.discarding_line = false;
+            self.skip_next_lf = false;
         }
 
         events
     }
 
+    fn advance_past_newline<'a>(&mut self, rest: &'a [u8], pos: usize) -> &'a [u8] {
+        if rest[pos] == b'\r' {
+            if pos + 1 < rest.len() {
+                if rest[pos + 1] == b'\n' {
+                    &rest[pos + 2..]
+                } else {
+                    &rest[pos + 1..]
+                }
+            } else {
+                // Trailing CR at chunk boundary: swallow a leading LF on the next chunk so CRLF
+                // is never misread as two line breaks.
+                self.skip_next_lf = true;
+                &[]
+            }
+        } else {
+            &rest[pos + 1..]
+        }
+    }
+
     /// Flushes any trailing line or buffered multi-line event at stream EOF. Idempotent.
     pub fn finish(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
+        self.skip_next_lf = false;
         if self.state.done {
             self.pending.clear();
+            self.discarding_line = false;
             return events;
         }
 
-        if !self.pending.is_empty() {
-            let mut trailing = std::mem::take(&mut self.pending);
-            if trailing.last() == Some(&b'\r') {
-                trailing.pop();
-            }
+        if self.discarding_line {
+            self.discarding_line = false;
+            self.pending.clear();
+        } else if !self.pending.is_empty() {
+            let trailing = std::mem::take(&mut self.pending);
             self.state.process_line(&trailing, &mut events);
         }
 
         if !self.state.done {
-            self.state.flush_data_buf(&mut events);
+            if self.state.discarding_event {
+                self.state.discarding_event = false;
+            } else {
+                self.state.flush_data_buf(&mut events);
+            }
         }
 
         events
@@ -683,7 +792,30 @@ impl SseCollector {
         }
 
         let index = if let Some(idx) = obj.get("index").and_then(Value::as_u64) {
-            idx as usize
+            let requested = idx as usize;
+            if !id.is_empty()
+                && self
+                    .tool_call_builders
+                    .get(&requested)
+                    .is_some_and(|existing| !existing.id.is_empty() && existing.id != id)
+            {
+                // Some local servers (e.g., Ollama OpenAI-compat) reuse `index: 0` across distinct
+                // tool calls. Match by `id` or allocate the next free slot instead of corrupting
+                // the previous call.
+                self.tool_call_builders
+                    .iter()
+                    .find(|(_, b)| b.id == id)
+                    .map(|(&existing_idx, _)| existing_idx)
+                    .unwrap_or_else(|| {
+                        self.tool_call_builders
+                            .keys()
+                            .next_back()
+                            .map(|last| last + 1)
+                            .unwrap_or(0)
+                    })
+            } else {
+                requested
+            }
         } else if !id.is_empty() {
             if let Some((&existing_idx, _)) =
                 self.tool_call_builders.iter().find(|(_, b)| b.id == id)
@@ -705,20 +837,38 @@ impl SseCollector {
         };
 
         let entry = self.tool_call_builders.entry(index).or_default();
+        let mut changed = false;
         if !id.is_empty() && entry.id.is_empty() {
             entry.id.push_str(id);
+            changed = true;
         }
         if !call_type.is_empty() && entry.call_type.is_empty() {
             entry.call_type.push_str(call_type);
+            changed = true;
         }
-        if !func_name.is_empty() {
-            entry.function_name.push_str(func_name);
+        if !func_name.is_empty() && entry.function_name != func_name {
+            if entry.function_arguments.is_empty() {
+                // Allow fragmented function names (e.g. "get_" + "weather") or cumulative prefixes
+                // before arguments begin, while ignoring backends that repeat the full name on
+                // every subsequent argument chunk.
+                if !entry.function_name.is_empty() && func_name.starts_with(&entry.function_name) {
+                    entry.function_name.clear();
+                    entry.function_name.push_str(func_name);
+                } else {
+                    entry.function_name.push_str(func_name);
+                }
+                changed = true;
+            } else if entry.function_name.is_empty() {
+                entry.function_name.push_str(func_name);
+                changed = true;
+            }
         }
         if let Some(args) = owned_args {
             entry.function_arguments.push_str(&args);
+            changed = true;
         }
 
-        true
+        changed
     }
 }
 
@@ -1228,5 +1378,165 @@ mod tests {
             (tps - expected_tps).abs() < 1e-6,
             "expected tok/s={expected_tps}, got {tps}"
         );
+    }
+
+    #[test]
+    fn empty_data_keepalive_without_blank_line_does_not_corrupt_following_json_frames() {
+        let raw = concat!(
+            "data:\n",
+            "data:   \n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n",
+            "data: [DONE]\n\n",
+        );
+
+        let mut parser = SseParser::new();
+        let mut events = parser.push_chunk(raw.as_bytes());
+        events.extend(parser.finish());
+
+        assert_eq!(
+            events,
+            vec![
+                SseEvent::Json(json!({"choices": [{"delta": {"content": "hello"}}]})),
+                SseEvent::Json(json!({"choices": [{"delta": {"content": " world"}}]})),
+                SseEvent::Done,
+            ]
+        );
+        assert_eq!(parser.malformed_count(), 0);
+        assert!(parser.is_done());
+    }
+
+    #[test]
+    fn parser_bounds_oversized_lines_and_multiline_events_and_recovers() {
+        // 1. Oversized single unterminated line split across chunks ending with CRLF split.
+        let mut parser = SseParser::with_limits(32, 64);
+        let mut events = Vec::new();
+        events.extend(parser.push_chunk(b"data: 01234567890123456789012345"));
+        events.extend(parser.push_chunk(b"678901234567890123456789\r"));
+        // Leading LF belongs to the discarded line's CRLF terminator; next frame must parse cleanly.
+        events.extend(parser.push_chunk(b"\ndata: {\"recovered\":1}\r\n\r\n"));
+        // 2. Oversized multi-line event exceeding max_event_bytes (64).
+        events.extend(parser.push_chunk(b"data: {\"big\":\"aaaaaaaaaaaaaaa\n"));
+        events.extend(parser.push_chunk(b"data: bbbbbbbbbbbbbbbbbbbbbbbb\n"));
+        events.extend(parser.push_chunk(b"data: cccccccccccccccccccccccc\n"));
+        events.extend(parser.push_chunk(b"data: dddddddddddddddddddddddd\n"));
+        events.extend(parser.push_chunk(b"\n"));
+        // 3. Valid event after blank separator must parse cleanly.
+        events.extend(parser.push_chunk(b"data: {\"recovered\":2}\n\ndata: [DONE]\n\n"));
+        events.extend(parser.finish());
+
+        assert_eq!(parser.malformed_count(), 2);
+        assert!(parser.is_done());
+        assert_eq!(events.len(), 5);
+        assert!(matches!(events[0], SseEvent::Malformed(_)));
+        assert_eq!(events[1], SseEvent::Json(json!({"recovered": 1})));
+        assert!(matches!(events[2], SseEvent::Malformed(_)));
+        assert_eq!(events[3], SseEvent::Json(json!({"recovered": 2})));
+        assert_eq!(events[4], SseEvent::Done);
+    }
+
+    #[test]
+    fn collector_deduplicates_repeated_tool_name_and_separates_reused_zero_index_by_id() {
+        let start = Instant::now();
+        let mut collector = SseCollector::new(start, 48);
+
+        let frames = [
+            // First tool call repeats full name on every continuation chunk.
+            (
+                80u64,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_weather",
+                                "type": "function",
+                                "function": { "name": "get_weather", "arguments": "{\"city\":" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            (
+                105,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_weather",
+                                "type": "function",
+                                "function": { "name": "get_weather", "arguments": "\"Tunis\"}" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            // Duplicate metadata-only flush chunk must NOT corrupt name or inject bogus ITL sample.
+            (
+                106,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_weather",
+                                "type": "function",
+                                "function": { "name": "get_weather", "arguments": "" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            // Second distinct tool call mistakenly reusing `index: 0` (Ollama quirk).
+            (
+                130,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_time",
+                                "type": "function",
+                                "function": { "name": "get_time", "arguments": "{\"tz\":\"UTC\"}" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+        ];
+
+        for (ms, payload) in frames {
+            let raw = format!("data: {payload}\n\n");
+            collector.push_chunk_at(raw.as_bytes(), start + Duration::from_millis(ms));
+        }
+        collector.push_chunk_at(b"data: [DONE]\n\n", start + Duration::from_millis(135));
+
+        let summary = collector.finish_at(start + Duration::from_millis(135));
+        assert_eq!(summary.tool_calls.len(), 2);
+        // Only 3 real token-bearing chunks (80ms, 105ms, 130ms) => 2 ITL samples of 25ms each.
+        assert_eq!(summary.token_chunk_count, 3);
+        assert!((summary.itl_p50_ms.expect("p50") - 25.0).abs() < 1e-6);
+        assert!((summary.itl_p95_ms.expect("p95") - 25.0).abs() < 1e-6);
+
+        let tc0 = &summary.tool_calls[0];
+        assert_eq!(tc0.id, "call_weather");
+        assert_eq!(tc0.function.name, "get_weather");
+        assert!(tc0.arguments_valid_json);
+        assert_eq!(
+            tc0.function.parsed_arguments,
+            Some(json!({"city": "Tunis"}))
+        );
+
+        let tc1 = &summary.tool_calls[1];
+        assert_eq!(tc1.index, 1);
+        assert_eq!(tc1.id, "call_time");
+        assert_eq!(tc1.function.name, "get_time");
+        assert!(tc1.arguments_valid_json);
+        assert_eq!(tc1.function.parsed_arguments, Some(json!({"tz": "UTC"})));
     }
 }
