@@ -1751,45 +1751,6 @@ impl TuiApp {
 
         let mut lines: Vec<Line<'static>> = Vec::new();
         lines.push(Line::from(Span::styled(
-            "DECLARED FUNCTION SCHEMAS",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )));
-
-        let declared = extract_declared_tool_schemas(&trace.request_json);
-        if declared.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "  No function schemas declared in request.",
-                Style::default().fg(Color::DarkGray),
-            )));
-        } else {
-            for (idx, schema) in declared.iter().enumerate() {
-                lines.push(Line::from(Span::styled(
-                    format!("  {}. {}", idx + 1, schema.name),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                if let Some(ref desc) = schema.description {
-                    lines.push(Line::from(Span::styled(
-                        format!("     {desc}"),
-                        Style::default().fg(Color::Gray),
-                    )));
-                }
-                if let Some(ref params_pretty) = schema.parameters_pretty {
-                    for param_line in params_pretty.lines() {
-                        lines.push(Line::from(Span::styled(
-                            format!("     {param_line}"),
-                            Style::default().fg(Color::White),
-                        )));
-                    }
-                }
-            }
-        }
-
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
             "EMITTED TOOL CALLS",
             Style::default()
                 .fg(Color::Magenta)
@@ -1802,6 +1763,7 @@ impl TuiApp {
                 "  No tool calls emitted by model.",
                 Style::default().fg(Color::DarkGray),
             )));
+            lines.push(Line::raw(""));
         } else {
             for tc in &tool_calls {
                 let parse_result = serde_json::from_str::<Value>(&tc.function.arguments);
@@ -1821,13 +1783,19 @@ impl TuiApp {
                 };
                 lines.push(Line::from(vec![
                     Span::styled(
-                        format!("  #{} {} (id: {})", tc.index, tc.function.name, tc.id),
+                        format!("  #{} {}", tc.index, tc.function.name),
                         Style::default()
                             .fg(Color::White)
                             .add_modifier(Modifier::BOLD),
                     ),
                     header_badge,
                 ]));
+                if !tc.id.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!("    id: {}", tc.id),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
 
                 match parse_result {
                     Ok(val) if valid => {
@@ -1873,6 +1841,44 @@ impl TuiApp {
                     }
                 }
                 lines.push(Line::raw(""));
+            }
+        }
+
+        lines.push(Line::from(Span::styled(
+            "DECLARED FUNCTION SCHEMAS",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+
+        let declared = extract_declared_tool_schemas(&trace.request_json);
+        if declared.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No function schemas declared in request.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            for (idx, schema) in declared.iter().enumerate() {
+                lines.push(Line::from(Span::styled(
+                    format!("  {}. {}", idx + 1, schema.name),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                if let Some(ref desc) = schema.description {
+                    lines.push(Line::from(Span::styled(
+                        format!("     {desc}"),
+                        Style::default().fg(Color::Gray),
+                    )));
+                }
+                if let Some(ref params_pretty) = schema.parameters_pretty {
+                    for param_line in params_pretty.lines() {
+                        lines.push(Line::from(Span::styled(
+                            format!("     {param_line}"),
+                            Style::default().fg(Color::White),
+                        )));
+                    }
+                }
             }
         }
 
@@ -2860,4 +2866,848 @@ pub async fn run_tui(state: Arc<ProxyState>, bind_addr: SocketAddr) -> Result<()
     let _ = input_thread.join();
 
     run_result
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    use super::*;
+    use crate::config::{CacheConfig, Config, RouteTarget, ServerConfig};
+    use crate::mock_server::{spawn_mock_server, MockServerConfig};
+    use crate::proxy::spawn_proxy_server_with_state;
+
+    const TEST_SIZES: [(u16, u16); 3] = [(80, 24), (140, 40), (50, 15)];
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl_key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn sample_backends() -> Vec<BackendHealth> {
+        vec![
+            BackendHealth {
+                name: "ollama".to_string(),
+                base_url: "http://127.0.0.1:11434".to_string(),
+                status: HealthStatus::Healthy,
+                latency_ms: Some(12),
+                last_checked_epoch_ms: Some(1_700_000_000_000),
+            },
+            BackendHealth {
+                name: "llamacpp".to_string(),
+                base_url: "http://127.0.0.1:8081".to_string(),
+                status: HealthStatus::Unhealthy,
+                latency_ms: None,
+                last_checked_epoch_ms: Some(1_700_000_000_000),
+            },
+        ]
+    }
+
+    fn render_to_buffer(app: &TuiApp, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| app.render(frame))
+            .expect("draw succeeds");
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_to_string(buf: &Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_trace(
+        id: &str,
+        ts: &str,
+        backend: &str,
+        model: &str,
+        cache_hit: bool,
+        status_code: u16,
+        request_json: String,
+        assembled_text: &str,
+        tool_calls: Vec<AssembledToolCall>,
+    ) -> CompletedTrace {
+        let has_tool_calls = !tool_calls.is_empty();
+        let tool_calls_json = if has_tool_calls {
+            serde_json::to_string(&tool_calls).ok()
+        } else {
+            None
+        };
+        CompletedTrace {
+            id: id.to_string(),
+            ts: ts.to_string(),
+            backend: backend.to_string(),
+            model: model.to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            stream: true,
+            cache_hit,
+            status_code,
+            ttft_ms: if status_code < 400 {
+                Some(if cache_hit { 2.5 } else { 42.0 })
+            } else {
+                None
+            },
+            total_ms: if cache_hit { 3.0 } else { 210.0 },
+            itl_p50_ms: if cache_hit { None } else { Some(14.0) },
+            itl_p95_ms: if cache_hit { None } else { Some(22.0) },
+            prompt_tokens: 24,
+            completion_tokens: if status_code < 400 { 48 } else { 0 },
+            usage_estimated: false,
+            tok_per_sec: if !cache_hit && status_code < 400 {
+                Some(62.4)
+            } else {
+                None
+            },
+            has_tool_calls,
+            request_json,
+            response_json: None,
+            assembled_text: assembled_text.to_string(),
+            tool_calls,
+            tool_calls_json,
+            error_msg: if status_code >= 400 {
+                Some(format!("upstream HTTP {status_code}"))
+            } else {
+                None
+            },
+            request_headers: vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                ("authorization".to_string(), "[REDACTED]".to_string()),
+            ],
+            response_headers: vec![
+                ("content-type".to_string(), "text/event-stream".to_string()),
+                ("x-llmtap-trace-id".to_string(), id.to_string()),
+                ("x-llmtap-backend".to_string(), backend.to_string()),
+                ("x-llmtap-model".to_string(), model.to_string()),
+                (
+                    "x-llmtap-cache".to_string(),
+                    if cache_hit { "HIT" } else { "MISS" }.to_string(),
+                ),
+            ],
+            raw_sse_chunks: Vec::new(),
+            raw_sse_truncated: false,
+            malformed_sse_chunks: 0,
+            saw_done: status_code < 400,
+        }
+    }
+
+    fn build_rich_app() -> TuiApp {
+        let mut app = TuiApp::new(
+            "127.0.0.1:8080",
+            CacheMode::Deterministic,
+            sample_backends(),
+        );
+        app.set_routing_catalog(
+            vec![
+                BackendConfig {
+                    name: "ollama".to_string(),
+                    base_url: "http://127.0.0.1:11434".to_string(),
+                    health_path: "/api/tags".to_string(),
+                    timeout_ms: 60_000,
+                },
+                BackendConfig {
+                    name: "llamacpp".to_string(),
+                    base_url: "http://127.0.0.1:8081".to_string(),
+                    health_path: "/health".to_string(),
+                    timeout_ms: 60_000,
+                },
+            ],
+            vec![RouteConfig {
+                alias: "auto".to_string(),
+                primary: None,
+                fallback: vec![RouteTarget {
+                    backend: "llamacpp".to_string(),
+                    model: "default".to_string(),
+                }],
+                max_prompt_chars: Some(600),
+                short_target: Some(RouteTarget {
+                    backend: "ollama".to_string(),
+                    model: "qwen2.5:1.5b".to_string(),
+                }),
+                long_target: Some(RouteTarget {
+                    backend: "ollama".to_string(),
+                    model: "qwen2.5:7b".to_string(),
+                }),
+            }],
+        );
+
+        let err_trace = make_trace(
+            "t-err",
+            "2026-12-27T14:21:00Z",
+            "llamacpp",
+            "llama3:8b",
+            false,
+            503,
+            json!({
+                "model": "llama3:8b",
+                "messages": [{"role": "user", "content": "Explain SIMD lanes"}]
+            })
+            .to_string(),
+            "",
+            Vec::new(),
+        );
+
+        let route_trace = make_trace(
+            "t-route",
+            "2026-12-27T14:21:41Z",
+            "ollama",
+            "qwen2.5:7b",
+            false,
+            200,
+            json!({
+                "model": "auto",
+                "messages": [
+                    {"role": "system", "content": "You are a concise Rust debugger."},
+                    {"role": "user", "content": "Summarize this stack trace in 2 lines."}
+                ]
+            })
+            .to_string(),
+            "The panic comes from an out-of-bounds slice index on line 42.",
+            Vec::new(),
+        );
+
+        let tool_trace = make_trace(
+            "t-tool",
+            "2026-12-27T14:21:58Z",
+            "ollama",
+            "qwen2.5:1.5b",
+            false,
+            200,
+            json!({
+                "model": "fast",
+                "messages": [{"role": "user", "content": "Check weather in Tunis 🌍 مرحبا"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Look up local forecast",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "city": {"type": "string"},
+                                "unit": {"type": "string"}
+                            },
+                            "required": ["city"]
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+            "",
+            vec![AssembledToolCall::from_parts(
+                0,
+                "call_weather_1".to_string(),
+                "function".to_string(),
+                "get_weather".to_string(),
+                r#"{"city":"Tunis","unit":"celsius"}"#.to_string(),
+            )],
+        );
+
+        let hit_trace = make_trace(
+            "t-hit",
+            "2026-12-27T14:22:08Z",
+            "ollama",
+            "qwen2.5:1.5b",
+            true,
+            200,
+            json!({
+                "model": "qwen2.5:1.5b",
+                "temperature": 0.0,
+                "messages": [
+                    {"role": "system", "content": "Be brief."},
+                    {"role": "user", "content": "Summarize this stack trace in 2 lines."}
+                ]
+            })
+            .to_string(),
+            "Out-of-bounds slice index on line 42.",
+            Vec::new(),
+        );
+
+        app.push_trace(err_trace);
+        app.push_trace(route_trace);
+        app.push_trace(tool_trace);
+        app.push_trace(hit_trace);
+        app
+    }
+
+    #[test]
+    fn renders_empty_state_across_all_tabs_and_terminal_sizes() {
+        let mut app = TuiApp::new(
+            "127.0.0.1:8080",
+            CacheMode::Deterministic,
+            sample_backends(),
+        );
+
+        for &(w, h) in &[(80, 24), (140, 40), (50, 15), (20, 8)] {
+            for tab in DetailTab::ALL {
+                app.set_active_tab(tab);
+                let buf = render_to_buffer(&app, w, h);
+                let text = buffer_to_string(&buf);
+                if w >= 80 {
+                    assert!(text.contains("llmtap v"), "missing version at {w}x{h}");
+                    assert!(text.contains("127.0.0.1:8080"), "missing bind at {w}x{h}");
+                    assert!(
+                        text.contains("ollama (12ms)"),
+                        "missing healthy pill at {w}x{h}"
+                    );
+                    assert!(
+                        text.contains("llamacpp (down)"),
+                        "missing down pill at {w}x{h}"
+                    );
+                    assert!(text.contains("reqs: 0"), "missing reqs counter at {w}x{h}");
+                    assert!(
+                        text.contains("No traces yet"),
+                        "missing empty trace notice at {w}x{h}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn renders_all_four_tabs_with_rich_traces_at_multiple_sizes() {
+        let mut app = build_rich_app();
+
+        // Tab 1: Conversation (select newest trace t-hit, then route trace t-route)
+        for &(w, h) in &TEST_SIZES {
+            app.set_active_tab(DetailTab::Conversation);
+            let buf = render_to_buffer(&app, w, h);
+            let text = buffer_to_string(&buf);
+            assert!(text.contains("[1] Conv"), "missing tab bar at {w}x{h}");
+            if w >= 80 {
+                assert!(text.contains("USER:"), "missing USER bubble at {w}x{h}");
+                assert!(
+                    text.contains("ASSISTANT"),
+                    "missing ASSISTANT bubble at {w}x{h}"
+                );
+                assert!(text.contains("HIT"), "missing HIT badge at {w}x{h}");
+                assert!(text.contains("MISS"), "missing MISS badge at {w}x{h}");
+                assert!(text.contains("ERR"), "missing ERR badge at {w}x{h}");
+                assert!(text.contains("[TOOL]"), "missing [TOOL] badge at {w}x{h}");
+            }
+            if w >= 140 {
+                assert!(
+                    text.contains("auto->qwen2.5:7b"),
+                    "missing alias->model route display at {w}x{h}:\n{text}"
+                );
+            }
+        }
+
+        // Select tool trace (index 1: newest is t-hit=0, t-tool=1) and check Tab 2 (Tools).
+        app.handle_key_event(key(KeyCode::Char('j')));
+        assert_eq!(app.selected_trace().map(|t| t.id.as_str()), Some("t-tool"));
+        app.handle_key_event(key(KeyCode::Char('2')));
+        assert_eq!(app.active_tab(), DetailTab::Tools);
+        for &(w, h) in &TEST_SIZES {
+            let buf = render_to_buffer(&app, w, h);
+            let text = buffer_to_string(&buf);
+            if w >= 80 {
+                assert!(
+                    text.contains("DECLARED FUNCTION SCHEMAS"),
+                    "missing schemas at {w}x{h}"
+                );
+                assert!(text.contains("get_weather"), "missing tool name at {w}x{h}");
+                assert!(
+                    text.contains("EMITTED TOOL CALLS"),
+                    "missing emitted section at {w}x{h}"
+                );
+                assert!(
+                    text.contains("[VALID JSON]"),
+                    "missing valid json badge at {w}x{h}"
+                );
+                assert!(
+                    text.contains("Tunis"),
+                    "missing pretty-printed arg at {w}x{h}"
+                );
+            }
+        }
+
+        // Tab 3: Raw JSON + headers + vertical scrolling.
+        app.handle_key_event(key(KeyCode::Char('3')));
+        assert_eq!(app.active_tab(), DetailTab::Raw);
+        for &(w, h) in &TEST_SIZES {
+            let buf = render_to_buffer(&app, w, h);
+            let text = buffer_to_string(&buf);
+            if w >= 80 {
+                assert!(
+                    text.contains("REQUEST HEADERS"),
+                    "missing req headers at {w}x{h}"
+                );
+                assert!(
+                    text.contains("RESPONSE HEADERS"),
+                    "missing resp headers at {w}x{h}"
+                );
+                assert!(
+                    text.contains("x-llmtap-trace-id"),
+                    "missing trace id header at {w}x{h}"
+                );
+                assert!(
+                    text.contains("[REDACTED]"),
+                    "missing redacted auth header at {w}x{h}"
+                );
+            }
+        }
+        let before_scroll = buffer_to_string(&render_to_buffer(&app, 100, 24));
+        app.handle_key_event(key(KeyCode::PageDown));
+        assert_eq!(app.detail_scroll(), 10);
+        let after_scroll = buffer_to_string(&render_to_buffer(&app, 100, 24));
+        assert_ne!(
+            before_scroll, after_scroll,
+            "PageDown should scroll Raw tab vertically"
+        );
+        app.handle_key_event(key(KeyCode::PageUp));
+        assert_eq!(app.detail_scroll(), 0);
+
+        // Tab 4: Metrics sparklines & cache savings summary.
+        app.handle_key_event(key(KeyCode::Char('4')));
+        assert_eq!(app.active_tab(), DetailTab::Metrics);
+        for &(w, h) in &TEST_SIZES {
+            let buf = render_to_buffer(&app, w, h);
+            let text = buffer_to_string(&buf);
+            if w >= 80 {
+                assert!(
+                    text.contains("CACHE SAVINGS"),
+                    "missing cache savings at {w}x{h}"
+                );
+                assert!(
+                    text.contains("TTFT (ms)"),
+                    "missing TTFT sparkline at {w}x{h}"
+                );
+                assert!(text.contains("tok/s"), "missing tok/s sparkline at {w}x{h}");
+                assert!(
+                    text.contains("qwen2.5:1.5b"),
+                    "missing model sparkline card at {w}x{h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn highlights_invalid_tool_call_json_in_red_across_sizes() {
+        let mut app = TuiApp::new(
+            "127.0.0.1:8080",
+            CacheMode::Deterministic,
+            sample_backends(),
+        );
+        let invalid_args = r#"{"city": "Tunis", "unit":"#;
+        let trace = make_trace(
+            "t-bad-tool",
+            "2026-12-27T14:25:00Z",
+            "ollama",
+            "qwen2.5:1.5b",
+            false,
+            200,
+            json!({
+                "model": "qwen2.5:1.5b",
+                "messages": [{"role": "user", "content": "Call tool"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": "broken_tool", "parameters": {"type": "object"}}
+                }]
+            })
+            .to_string(),
+            "",
+            vec![
+                AssembledToolCall::from_parts(
+                    0,
+                    "call_ok".to_string(),
+                    "function".to_string(),
+                    "good_tool".to_string(),
+                    r#"{"ok":true}"#.to_string(),
+                ),
+                AssembledToolCall::from_parts(
+                    1,
+                    "call_bad".to_string(),
+                    "function".to_string(),
+                    "broken_tool".to_string(),
+                    invalid_args.to_string(),
+                ),
+            ],
+        );
+        app.push_trace(trace);
+        app.set_active_tab(DetailTab::Tools);
+
+        for &(w, h) in &TEST_SIZES {
+            let buf = render_to_buffer(&app, w, h);
+            if w >= 80 {
+                let mut found_red_invalid_badge = false;
+                let mut found_red_invalid_arg = false;
+                let mut found_green_valid_badge = false;
+
+                for y in 0..buf.area.height {
+                    let row_text: String =
+                        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+
+                    if let Some(byte_idx) = row_text.find("[INVALID JSON]") {
+                        let col = row_text[..byte_idx].chars().count() as u16;
+                        if buf[(col, y)].fg == Color::Red {
+                            found_red_invalid_badge = true;
+                        }
+                    }
+                    if let Some(byte_idx) = row_text.find("{\"city\": \"Tunis\"") {
+                        let col = row_text[..byte_idx].chars().count() as u16;
+                        if buf[(col, y)].fg == Color::Red {
+                            found_red_invalid_arg = true;
+                        }
+                    }
+                    if let Some(byte_idx) = row_text.find("[VALID JSON]") {
+                        let col = row_text[..byte_idx].chars().count() as u16;
+                        if buf[(col, y)].fg == Color::Green {
+                            found_green_valid_badge = true;
+                        }
+                    }
+                }
+
+                assert!(
+                    found_red_invalid_badge,
+                    "expected [INVALID JSON] badge rendered in Color::Red at {w}x{h}"
+                );
+                assert!(
+                    found_red_invalid_arg,
+                    "expected malformed JSON argument line rendered in Color::Red at {w}x{h}"
+                );
+                assert!(
+                    found_green_valid_badge,
+                    "expected [VALID JSON] badge rendered in Color::Green at {w}x{h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fuzzy_filter_matches_model_backend_prompt_and_tool_names() {
+        let mut app = build_rich_app();
+        assert_eq!(app.filtered_count(), 4);
+
+        let type_search = |app: &mut TuiApp, query: &str| {
+            app.handle_key_event(key(KeyCode::Char('/')));
+            assert_eq!(app.input_mode(), InputMode::Search);
+            for ch in query.chars() {
+                app.handle_key_event(key(KeyCode::Char(ch)));
+            }
+            app.handle_key_event(key(KeyCode::Enter));
+            assert_eq!(app.input_mode(), InputMode::Normal);
+        };
+
+        // 1. Fuzzy model subsequence ("qwn7" -> "qwen2.5:7b")
+        type_search(&mut app, "qwn7");
+        assert_eq!(app.filtered_count(), 1);
+        assert_eq!(app.selected_trace().map(|t| t.id.as_str()), Some("t-route"));
+
+        // Clear via Esc in normal mode.
+        app.handle_key_event(key(KeyCode::Esc));
+        assert_eq!(app.filtered_count(), 4);
+
+        // 2. Backend filter ("llamacpp")
+        type_search(&mut app, "llamacpp");
+        assert_eq!(app.filtered_count(), 1);
+        assert_eq!(app.selected_trace().map(|t| t.id.as_str()), Some("t-err"));
+
+        // 3. Prompt text filter ("stack trace")
+        app.handle_key_event(key(KeyCode::Esc));
+        type_search(&mut app, "stack trace");
+        assert_eq!(app.filtered_count(), 2);
+
+        // 4. Fuzzy tool name filter ("gtwthr" -> "get_weather")
+        app.handle_key_event(key(KeyCode::Esc));
+        type_search(&mut app, "gtwthr");
+        assert_eq!(app.filtered_count(), 1);
+        assert_eq!(app.selected_trace().map(|t| t.id.as_str()), Some("t-tool"));
+
+        // 5. Non-matching query renders empty filtered state safely at all sizes.
+        app.handle_key_event(key(KeyCode::Esc));
+        type_search(&mut app, "zzzxxyy_no_match");
+        assert_eq!(app.filtered_count(), 0);
+        assert!(app.selected_trace().is_none());
+        for &(w, h) in &TEST_SIZES {
+            let text = buffer_to_string(&render_to_buffer(&app, w, h));
+            if w >= 80 {
+                assert!(
+                    text.contains("No traces matching"),
+                    "missing empty search msg at {w}x{h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_cache_mode_cycling_updates_ui_and_proxy_state() {
+        let mut cfg = Config::default();
+        cfg.cache.db_path = PathBuf::from(":memory:");
+        cfg.cache.mode = CacheMode::Deterministic;
+        let state = Arc::new(ProxyState::new(cfg).expect("in-memory proxy state"));
+
+        let mut app = TuiApp::new("127.0.0.1:8080", state.cache_mode(), sample_backends());
+
+        for expected in [CacheMode::All, CacheMode::Off, CacheMode::Deterministic] {
+            let action = app.handle_key_event(key(KeyCode::Char('c')));
+            assert!(
+                matches!(action, Some(TuiAction::CycleCacheMode(m)) if m == expected),
+                "expected CycleCacheMode({expected:?}), got {action:?}"
+            );
+            state.set_cache_mode(expected);
+            assert_eq!(state.cache_mode(), expected);
+            assert_eq!(app.cache_mode(), expected);
+
+            for &(w, h) in &TEST_SIZES {
+                let text = buffer_to_string(&render_to_buffer(&app, w, h));
+                if w >= 80 {
+                    assert!(
+                        text.contains(&format!("cache: {}", expected.as_str())),
+                        "header should display active cache mode '{}' at {w}x{h}",
+                        expected.as_str()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replay_picker_export_modal_and_quit_actions_work_across_sizes() {
+        let mut app = build_rich_app();
+
+        // Open Replay picker with 'r' and verify rendering across sizes.
+        assert!(app.handle_key_event(key(KeyCode::Char('r'))).is_none());
+        assert!(matches!(
+            app.active_modal(),
+            Some(ActiveModal::ReplayPicker { .. })
+        ));
+        for &(w, h) in &TEST_SIZES {
+            let text = buffer_to_string(&render_to_buffer(&app, w, h));
+            if w >= 80 {
+                assert!(
+                    text.contains("Replay Trace"),
+                    "missing replay modal at {w}x{h}"
+                );
+                assert!(
+                    text.contains("Same target:"),
+                    "missing same target option at {w}x{h}"
+                );
+            }
+        }
+
+        // Navigate to an alternate target, enter custom model edit mode, append suffix, and confirm.
+        app.handle_key_event(key(KeyCode::Char('j')));
+        app.handle_key_event(key(KeyCode::Char('m')));
+        app.handle_key_event(key(KeyCode::Char('-')));
+        app.handle_key_event(key(KeyCode::Char('v')));
+        app.handle_key_event(key(KeyCode::Char('2')));
+        let replay_action = app.handle_key_event(key(KeyCode::Enter));
+        assert!(app.active_modal().is_none());
+        match replay_action {
+            Some(TuiAction::Replay {
+                trace,
+                backend,
+                model,
+            }) => {
+                assert_eq!(trace.id, "t-hit");
+                assert!(!backend.is_empty());
+                assert!(
+                    model.ends_with("-v2"),
+                    "expected custom model suffix, got {model}"
+                );
+            }
+            other => panic!("expected Replay action, got {other:?}"),
+        }
+
+        // Open Export picker with 'e', render across sizes, and test curl/json/md exports to disk.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for (shortcut, expected_fmt, expected_ext) in [
+            ('1', ExportFormat::Curl, "sh"),
+            ('2', ExportFormat::Json, "json"),
+            ('3', ExportFormat::Md, "md"),
+        ] {
+            assert!(app.handle_key_event(key(KeyCode::Char('e'))).is_none());
+            assert!(matches!(
+                app.active_modal(),
+                Some(ActiveModal::ExportPicker { .. })
+            ));
+            for &(w, h) in &TEST_SIZES {
+                let text = buffer_to_string(&render_to_buffer(&app, w, h));
+                if w >= 80 {
+                    assert!(
+                        text.contains("Export Trace"),
+                        "missing export modal at {w}x{h}"
+                    );
+                }
+            }
+            let action = app.handle_key_event(key(KeyCode::Char(shortcut)));
+            let Some(TuiAction::Export { trace, format }) = action else {
+                panic!("expected Export action for '{shortcut}'");
+            };
+            assert_eq!(format, expected_fmt);
+            let written =
+                export_trace_to_dir(&trace, app.bind_addr(), format, tmp.path()).expect("export");
+            assert_eq!(
+                written.extension().and_then(|e| e.to_str()),
+                Some(expected_ext)
+            );
+            let content = std::fs::read_to_string(&written).expect("read exported file");
+            match format {
+                ExportFormat::Curl => {
+                    assert!(content.contains("curl "));
+                    assert!(content.contains("http://127.0.0.1:8080/v1/chat/completions"));
+                }
+                ExportFormat::Json => {
+                    let parsed: Value =
+                        serde_json::from_str(&content).expect("valid exported json");
+                    assert_eq!(parsed["id"], "t-hit");
+                }
+                ExportFormat::Md => {
+                    assert!(content.contains("# llmtap Trace `t-hit`"));
+                    assert!(content.contains("Out-of-bounds slice index"));
+                }
+            }
+        }
+
+        // Quit via 'q' and Ctrl-C.
+        let quit_action = app.handle_key_event(key(KeyCode::Char('q')));
+        assert!(matches!(quit_action, Some(TuiAction::Quit)));
+        assert!(app.should_quit());
+
+        let mut app2 = build_rich_app();
+        let ctrl_c_action = app2.handle_key_event(ctrl_key('c'));
+        assert!(matches!(ctrl_c_action, Some(TuiAction::Quit)));
+        assert!(app2.should_quit());
+    }
+
+    #[tokio::test]
+    async fn async_replay_sqlite_preload_and_live_broadcast_integrate_cleanly() {
+        let primary_mock = spawn_mock_server(MockServerConfig {
+            bind: "127.0.0.1:0".to_string(),
+            model: "m-primary".to_string(),
+            ttft_ms: 5,
+            tok_per_sec: 1000,
+            fail_every: 0,
+            emit_tool_call: false,
+            allow_lan: false,
+        })
+        .await
+        .expect("primary mock starts");
+
+        let alt_mock = spawn_mock_server(MockServerConfig {
+            bind: "127.0.0.1:0".to_string(),
+            model: "m-alt".to_string(),
+            ttft_ms: 5,
+            tok_per_sec: 1000,
+            fail_every: 0,
+            emit_tool_call: false,
+            allow_lan: false,
+        })
+        .await
+        .expect("alt mock starts");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = Config {
+            server: ServerConfig {
+                bind: "127.0.0.1:0".to_string(),
+                allow_lan: false,
+            },
+            cache: CacheConfig {
+                mode: CacheMode::Deterministic,
+                db_path: tmp.path().join("tui_replay.db"),
+                ..CacheConfig::default()
+            },
+            backends: vec![
+                BackendConfig {
+                    name: "primary".to_string(),
+                    base_url: primary_mock.base_url(),
+                    health_path: "/health".to_string(),
+                    timeout_ms: 5000,
+                },
+                BackendConfig {
+                    name: "alt".to_string(),
+                    base_url: alt_mock.base_url(),
+                    health_path: "/health".to_string(),
+                    timeout_ms: 5000,
+                },
+            ],
+            routes: Vec::new(),
+        };
+
+        let (proxy, state) = spawn_proxy_server_with_state(cfg)
+            .await
+            .expect("proxy starts");
+
+        // Send an initial streaming request through the proxy.
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/chat/completions", proxy.base_url()))
+            .json(&json!({
+                "model": "m-primary",
+                "stream": true,
+                "messages": [{"role": "user", "content": "Hello from replay test"}]
+            }))
+            .send()
+            .await
+            .expect("initial request succeeds");
+        assert_eq!(resp.status(), 200);
+        let _ = resp.text().await;
+
+        // Preload from SQLite (simulating TUI startup) and subscribe to live broadcasts.
+        let mut trace_rx = state.subscribe_traces();
+        let stored = state
+            .storage()
+            .list_traces(TraceQuery {
+                limit: 50,
+                model: None,
+                tools_only: false,
+            })
+            .await
+            .expect("list stored traces");
+        assert_eq!(stored.len(), 1);
+
+        let mut app = TuiApp::with_bind_socket(
+            proxy.addr,
+            state.cache_mode(),
+            state.router().health_snapshot(),
+        );
+        app.preload_traces(stored.into_iter().map(CompletedTrace::from).collect());
+        assert_eq!(app.trace_count(), 1);
+        let original = app.selected_trace().expect("preloaded trace").clone();
+        assert_eq!(original.backend, "primary");
+        assert_eq!(original.model, "m-primary");
+
+        // Replay asynchronously against alternate backend/model and verify broadcast delivery.
+        let replayed = state
+            .replay_trace(&original, Some("alt"), Some("m-alt"))
+            .await
+            .expect("async replay succeeds");
+        assert_ne!(replayed.id, original.id);
+        assert_eq!(replayed.backend, "alt");
+        assert_eq!(replayed.model, "m-alt");
+        assert!(!replayed.cache_hit);
+        assert_eq!(replayed.status_code, 200);
+
+        let broadcasted = tokio::time::timeout(Duration::from_secs(2), trace_rx.recv())
+            .await
+            .expect("broadcast arrives promptly")
+            .expect("broadcast ok");
+        assert_eq!(broadcasted.id, replayed.id);
+
+        app.push_trace(broadcasted);
+        assert_eq!(app.trace_count(), 2);
+        assert_eq!(
+            app.selected_trace().map(|t| t.id.as_str()),
+            Some(replayed.id.as_str())
+        );
+        assert_eq!(app.metrics().total_requests(), 2);
+        assert!(app.metrics().model_metrics("m-primary").is_some());
+        assert!(app.metrics().model_metrics("m-alt").is_some());
+
+        proxy.shutdown().await.expect("proxy shutdown");
+        primary_mock.shutdown().await.expect("primary shutdown");
+        alt_mock.shutdown().await.expect("alt shutdown");
+    }
 }
