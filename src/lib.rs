@@ -4,6 +4,7 @@ pub mod error;
 pub mod mock_server;
 pub mod proxy;
 pub mod sse;
+pub mod storage;
 
 pub use config::{BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget};
 pub use error::{LlmtapError, Result};
@@ -16,3 +17,4 @@ pub use sse::{
     compute_percentile, estimate_tokens_from_bytes, extract_non_streaming_tool_calls,
     AssembledToolCall, AssembledToolFunction, SseCollector, SseEvent, SseParser, SseSummary,
 };
+pub use storage::{Storage, StoredTrace, TraceQuery};
