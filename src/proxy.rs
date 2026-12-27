@@ -1215,15 +1215,19 @@ async fn healthz_handler(State(state): State<Arc<ProxyState>>) -> impl IntoRespo
         }));
     }
 
+    let cache_stats = state.storage.cache_stats().await.unwrap_or_default();
+
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": state.started_at.elapsed().as_secs(),
         "cache": {
-            "mode": state.config.cache.mode.as_str(),
-            "entries": 0,
-            "hits": 0,
-            "misses": 0
+            "mode": state.cache_mode().as_str(),
+            "entries": cache_stats.entries,
+            "hits": state.runtime_cache_hits(),
+            "misses": state.runtime_cache_misses(),
+            "total_cached_hits": cache_stats.total_hits,
+            "payload_bytes": cache_stats.total_bytes
         },
         "backends": backend_statuses
     }))

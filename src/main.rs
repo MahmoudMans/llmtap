@@ -1,6 +1,9 @@
+use std::path::PathBuf;
+
 use clap::Parser;
-use llmtap::cli::{Cli, Commands};
-use llmtap::{run_mock_server, run_proxy_server, Config, LlmtapError, Result};
+use llmtap::cli::{CacheCommand, Cli, Commands};
+use llmtap::config::DEFAULT_DB_PATH;
+use llmtap::{run_mock_server, run_proxy_server, Config, LlmtapError, Result, Storage};
 use tracing_subscriber::EnvFilter;
 
 fn install_panic_hook() {
@@ -30,6 +33,14 @@ async fn main() {
     }
 }
 
+fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
+    explicit.unwrap_or_else(|| {
+        Config::load(None)
+            .map(|c| c.cache.db_path)
+            .unwrap_or_else(|_| PathBuf::from(DEFAULT_DB_PATH))
+    })
+}
+
 async fn run() -> Result<()> {
     let cli = Cli::parse();
 
@@ -49,8 +60,42 @@ async fn run() -> Result<()> {
         Commands::Replay(_) => Err(LlmtapError::NotImplemented(
             "llmtap replay is scheduled for Milestone 7".to_string(),
         )),
-        Commands::Cache(_) => Err(LlmtapError::NotImplemented(
-            "llmtap cache is scheduled for Milestone 3".to_string(),
-        )),
+        Commands::Cache(cache_args) => match cache_args.command {
+            CacheCommand::Stats { db_path } => {
+                let path = resolve_db_path(db_path);
+                let storage = Storage::open(&path).await?;
+                let stats = storage.cache_stats().await?;
+                println!("Database:       {}", path.display());
+                println!(
+                    "Cache entries:  {} ({} streaming)",
+                    stats.entries, stats.stream_entries
+                );
+                println!("Total hits:     {}", stats.total_hits);
+                println!("Payload bytes:  {}", stats.total_bytes);
+                println!("DB size bytes:  {}", stats.db_size_bytes);
+                println!("Stored traces:  {}", stats.trace_count);
+                Ok(())
+            }
+            CacheCommand::Clear {
+                older_than_days,
+                db_path,
+            } => {
+                let path = resolve_db_path(db_path);
+                let storage = Storage::open(&path).await?;
+                let deleted = storage.cache_clear(older_than_days).await?;
+                match older_than_days {
+                    Some(days) => {
+                        println!(
+                            "Cleared {deleted} cache entries older than {days} day(s) from {}",
+                            path.display()
+                        );
+                    }
+                    None => {
+                        println!("Cleared {deleted} cache entries from {}", path.display());
+                    }
+                }
+                Ok(())
+            }
+        },
     }
 }
