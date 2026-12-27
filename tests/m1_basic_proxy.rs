@@ -1,0 +1,270 @@
+use assert_cmd::Command;
+use llmtap::config::{
+    BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget, ServerConfig,
+};
+use llmtap::{spawn_mock_server, spawn_proxy_server, LlmtapError, MockServerConfig};
+use predicates::prelude::*;
+use serde_json::{json, Value};
+
+fn build_test_config(mock_base_url: String, cache_mode: CacheMode) -> Config {
+    Config {
+        server: ServerConfig {
+            bind: "127.0.0.1:0".to_string(),
+            allow_lan: false,
+        },
+        cache: CacheConfig {
+            mode: cache_mode,
+            ..CacheConfig::default()
+        },
+        backends: vec![BackendConfig {
+            name: "mock".to_string(),
+            base_url: mock_base_url,
+            health_path: "/health".to_string(),
+            timeout_ms: 10_000,
+        }],
+        routes: vec![RouteConfig {
+            alias: "fast".to_string(),
+            primary: Some(RouteTarget {
+                backend: "mock".to_string(),
+                model: "mock-fast".to_string(),
+            }),
+            fallback: Vec::new(),
+            max_prompt_chars: None,
+            short_target: None,
+            long_target: None,
+        }],
+    }
+}
+
+#[tokio::test]
+async fn proxy_forwards_openai_endpoints_with_custom_headers() {
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-fast".to_string(),
+        ttft_ms: 25,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock server starts");
+
+    let proxy = spawn_proxy_server(build_test_config(mock.base_url(), CacheMode::Deterministic))
+        .await
+        .expect("proxy starts");
+
+    let client = reqwest::Client::new();
+
+    // 1. POST /v1/chat/completions via route alias "fast"
+    let chat_resp = client
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "messages": [{"role": "user", "content": "Hello via proxy"}]
+        }))
+        .send()
+        .await
+        .expect("chat request");
+    assert_eq!(chat_resp.status(), 200);
+
+    let trace_id = chat_resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id header")
+        .to_string();
+    assert!(!trace_id.is_empty());
+    assert_eq!(
+        chat_resp
+            .headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock")
+    );
+    assert_eq!(
+        chat_resp
+            .headers()
+            .get("x-llmtap-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock-fast")
+    );
+    assert_eq!(
+        chat_resp
+            .headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let ttft_ms: u64 = chat_resp
+        .headers()
+        .get("x-llmtap-ttft-ms")
+        .and_then(|v| v.to_str().ok())
+        .expect("ttft header")
+        .parse()
+        .expect("numeric ttft");
+    assert!(ttft_ms >= 20, "expected ttft_ms >= 20, got {ttft_ms}");
+
+    let chat_json: Value = chat_resp.json().await.expect("valid chat json");
+    assert_eq!(chat_json["model"], "mock-fast");
+    assert!(chat_json["choices"][0]["message"]["content"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    // 2. POST /v1/completions
+    let cmpl_resp = client
+        .post(format!("{}/v1/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "prompt": "Write a one-line Rust sum of a Vec<i32>."
+        }))
+        .send()
+        .await
+        .expect("completions request");
+    assert_eq!(cmpl_resp.status(), 200);
+    assert_eq!(
+        cmpl_resp
+            .headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock")
+    );
+    let cmpl_json: Value = cmpl_resp.json().await.expect("valid completions json");
+    assert_eq!(cmpl_json["object"], "text_completion");
+    assert!(cmpl_json["choices"][0]["text"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    // 3. POST /v1/embeddings
+    let emb_resp = client
+        .post(format!("{}/v1/embeddings", proxy.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "input": "hello embeddings"
+        }))
+        .send()
+        .await
+        .expect("embeddings request");
+    assert_eq!(emb_resp.status(), 200);
+    assert_eq!(
+        emb_resp
+            .headers()
+            .get("x-llmtap-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock-fast")
+    );
+    let emb_json: Value = emb_resp.json().await.expect("valid embeddings json");
+    assert!(emb_json["data"][0]["embedding"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty()));
+
+    // 4. GET /v1/models aggregates aliases and backend models
+    let models_json: Value = client
+        .get(format!("{}/v1/models", proxy.base_url()))
+        .send()
+        .await
+        .expect("models request")
+        .json()
+        .await
+        .expect("valid models json");
+    let model_ids: Vec<&str> = models_json["data"]
+        .as_array()
+        .expect("models array")
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(model_ids.contains(&"fast"));
+    assert!(model_ids.contains(&"mock-fast"));
+
+    // 5. GET /healthz reports proxy uptime, cache stats, and healthy backend
+    let health_json: Value = client
+        .get(format!("{}/healthz", proxy.base_url()))
+        .send()
+        .await
+        .expect("healthz request")
+        .json()
+        .await
+        .expect("valid healthz json");
+    assert_eq!(health_json["status"], "ok");
+    assert_eq!(health_json["cache"]["mode"], "deterministic");
+    assert_eq!(health_json["backends"][0]["name"], "mock");
+    assert_eq!(health_json["backends"][0]["healthy"], true);
+    assert!(health_json["backends"][0]["latency_ms"].is_u64());
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+}
+
+#[tokio::test]
+async fn proxy_sets_cache_bypass_header_when_cache_mode_off() {
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-fast".to_string(),
+        ttft_ms: 0,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock server starts");
+
+    let proxy = spawn_proxy_server(build_test_config(mock.base_url(), CacheMode::Off))
+        .await
+        .expect("proxy starts");
+
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "mock-fast",
+            "messages": [{"role": "user", "content": "Bypass test"}]
+        }))
+        .send()
+        .await
+        .expect("chat request");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("BYPASS")
+    );
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+}
+
+#[tokio::test]
+async fn spawn_proxy_refuses_non_loopback_bind_without_allow_lan() {
+    let config = Config {
+        server: ServerConfig {
+            bind: "0.0.0.0:0".to_string(),
+            allow_lan: false,
+        },
+        ..Config::default()
+    };
+    let result = spawn_proxy_server(config).await;
+    assert!(matches!(result, Err(LlmtapError::UnsafeBindAddress { .. })));
+}
+
+#[test]
+fn cli_help_lists_all_subcommands_and_rejects_non_loopback() {
+    let bin = env!("CARGO_BIN_EXE_llmtap");
+
+    Command::new(bin)
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("serve"))
+        .stdout(predicate::str::contains("mock-server"))
+        .stdout(predicate::str::contains("bench"))
+        .stdout(predicate::str::contains("traces"))
+        .stdout(predicate::str::contains("replay"))
+        .stdout(predicate::str::contains("cache"));
+
+    Command::new(bin)
+        .args(["serve", "--headless", "--bind", "0.0.0.0:0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--allow-lan"));
+}
