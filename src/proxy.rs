@@ -79,6 +79,12 @@ pub struct CompletedTrace {
     pub tool_calls: Vec<AssembledToolCall>,
     pub tool_calls_json: Option<String>,
     pub error_msg: Option<String>,
+    /// Sanitized HTTP request headers captured for Raw tab inspection.
+    #[serde(default)]
+    pub request_headers: Vec<(String, String)>,
+    /// HTTP response headers returned to the client for Raw tab inspection.
+    #[serde(default)]
+    pub response_headers: Vec<(String, String)>,
     /// Raw SSE byte chunks recorded verbatim by the stream tee for deterministic cache replay.
     #[serde(skip)]
     pub raw_sse_chunks: Vec<Bytes>,
@@ -86,6 +92,82 @@ pub struct CompletedTrace {
     pub raw_sse_truncated: bool,
     pub malformed_sse_chunks: usize,
     pub saw_done: bool,
+}
+
+impl From<StoredTrace> for CompletedTrace {
+    fn from(trace: StoredTrace) -> Self {
+        let tool_calls: Vec<AssembledToolCall> = trace
+            .tool_calls_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+
+        let mut response_headers = vec![
+            (
+                header::CONTENT_TYPE.as_str().to_string(),
+                if trace.stream {
+                    "text/event-stream; charset=utf-8".to_string()
+                } else {
+                    "application/json".to_string()
+                },
+            ),
+            (HEADER_TRACE_ID.to_string(), trace.id.clone()),
+            (HEADER_BACKEND.to_string(), trace.backend.clone()),
+            (HEADER_MODEL.to_string(), trace.model.clone()),
+            (
+                HEADER_CACHE.to_string(),
+                if trace.cache_hit {
+                    "HIT".to_string()
+                } else {
+                    "MISS".to_string()
+                },
+            ),
+        ];
+        if !trace.stream {
+            if let Some(ttft) = trace.ttft_ms {
+                response_headers.push((
+                    HEADER_TTFT_MS.to_string(),
+                    format!("{}", ttft.round() as u64),
+                ));
+            }
+        }
+
+        let saw_done = trace.stream && trace.error_msg.is_none();
+        Self {
+            id: trace.id,
+            ts: trace.ts,
+            backend: trace.backend,
+            model: trace.model,
+            endpoint: trace.endpoint,
+            stream: trace.stream,
+            cache_hit: trace.cache_hit,
+            status_code: trace.status_code,
+            ttft_ms: trace.ttft_ms,
+            total_ms: trace.total_ms,
+            itl_p50_ms: trace.itl_p50_ms,
+            itl_p95_ms: trace.itl_p95_ms,
+            prompt_tokens: trace.prompt_tokens,
+            completion_tokens: trace.completion_tokens,
+            usage_estimated: trace.usage_estimated,
+            tok_per_sec: trace.tok_per_sec,
+            has_tool_calls: trace.has_tool_calls || !tool_calls.is_empty(),
+            request_json: trace.request_json,
+            response_json: trace.response_json,
+            assembled_text: trace.assembled_text,
+            tool_calls,
+            tool_calls_json: trace.tool_calls_json,
+            error_msg: trace.error_msg,
+            request_headers: vec![(
+                header::CONTENT_TYPE.as_str().to_string(),
+                "application/json".to_string(),
+            )],
+            response_headers,
+            raw_sse_chunks: Vec::new(),
+            raw_sse_truncated: false,
+            malformed_sse_chunks: 0,
+            saw_done,
+        }
+    }
 }
 
 pub struct ProxyState {
@@ -214,6 +296,7 @@ impl ProxyState {
             backend = %trace.backend,
             model = %trace.model,
             stream = trace.stream,
+            cache_hit = trace.cache_hit,
             status = trace.status_code,
             ttft_ms = ?trace.ttft_ms,
             total_ms = trace.total_ms,
@@ -373,6 +456,8 @@ struct StreamTraceMeta {
     endpoint: String,
     status_code: u16,
     request_json: String,
+    request_headers: Vec<(String, String)>,
+    response_headers: Vec<(String, String)>,
     cache_write: Option<CacheWriteSpec>,
 }
 
@@ -458,6 +543,8 @@ impl SseTeeStream {
             tool_calls: summary.tool_calls,
             tool_calls_json: summary.tool_calls_json,
             error_msg,
+            request_headers: meta.request_headers.clone(),
+            response_headers: meta.response_headers.clone(),
             raw_sse_chunks: raw_chunks,
             raw_sse_truncated,
             malformed_sse_chunks: summary.malformed_chunks,
@@ -734,6 +821,7 @@ async fn forward_endpoint(
         .resolve_candidates(requested_model.as_deref(), prompt_chars)?;
     let candidates = state.router.order_candidates_by_health(raw_candidates);
     let original_request_json = serde_json::to_string(&payload).unwrap_or_default();
+    let captured_request_headers = capture_request_headers(&req_headers);
 
     let trace_id = state.next_trace_id();
     let req_start = Instant::now();
@@ -787,41 +875,6 @@ async fn forward_endpoint(
                         .and_then(|s| serde_json::from_str(s).ok())
                         .unwrap_or_default();
 
-                    let trace = CompletedTrace {
-                        id: trace_id.clone(),
-                        ts: Utc::now().to_rfc3339(),
-                        backend: candidate.backend.name.clone(),
-                        model: candidate.model.clone(),
-                        endpoint: path.to_string(),
-                        stream: entry.is_stream,
-                        cache_hit: true,
-                        status_code: StatusCode::OK.as_u16(),
-                        ttft_ms: Some(total_ms),
-                        total_ms,
-                        itl_p50_ms: None,
-                        itl_p95_ms: None,
-                        prompt_tokens: meta.prompt_tokens,
-                        completion_tokens: meta.completion_tokens,
-                        usage_estimated: meta.usage_estimated,
-                        tok_per_sec: None,
-                        has_tool_calls: meta.has_tool_calls,
-                        request_json: original_request_json,
-                        response_json,
-                        assembled_text: meta.assembled_text,
-                        tool_calls,
-                        tool_calls_json: meta.tool_calls_json,
-                        error_msg: None,
-                        raw_sse_chunks: Vec::new(),
-                        raw_sse_truncated: false,
-                        malformed_sse_chunks: 0,
-                        saw_done: entry.is_stream,
-                    };
-
-                    if let Err(err) = state.storage.insert_trace(StoredTrace::from(&trace)).await {
-                        tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist cache-hit trace");
-                    }
-                    state.record_trace(trace);
-
                     let mut response = Response::new(Body::from(entry.payload_blob));
                     *response.status_mut() = StatusCode::OK;
                     let headers = response.headers_mut();
@@ -848,6 +901,44 @@ async fn forward_endpoint(
                     if !entry.is_stream {
                         insert_header_safe(headers, HEADER_TTFT_MS, &ttft_header_ms.to_string());
                     }
+                    let captured_response_headers = capture_response_headers(response.headers());
+
+                    let trace = CompletedTrace {
+                        id: trace_id.clone(),
+                        ts: Utc::now().to_rfc3339(),
+                        backend: candidate.backend.name.clone(),
+                        model: candidate.model.clone(),
+                        endpoint: path.to_string(),
+                        stream: entry.is_stream,
+                        cache_hit: true,
+                        status_code: StatusCode::OK.as_u16(),
+                        ttft_ms: Some(total_ms),
+                        total_ms,
+                        itl_p50_ms: None,
+                        itl_p95_ms: None,
+                        prompt_tokens: meta.prompt_tokens,
+                        completion_tokens: meta.completion_tokens,
+                        usage_estimated: meta.usage_estimated,
+                        tok_per_sec: None,
+                        has_tool_calls: meta.has_tool_calls,
+                        request_json: original_request_json,
+                        response_json,
+                        assembled_text: meta.assembled_text,
+                        tool_calls,
+                        tool_calls_json: meta.tool_calls_json,
+                        error_msg: None,
+                        request_headers: captured_request_headers,
+                        response_headers: captured_response_headers,
+                        raw_sse_chunks: Vec::new(),
+                        raw_sse_truncated: false,
+                        malformed_sse_chunks: 0,
+                        saw_done: entry.is_stream,
+                    };
+
+                    if let Err(err) = state.storage.insert_trace(StoredTrace::from(&trace)).await {
+                        tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist cache-hit trace");
+                    }
+                    state.record_trace(trace);
                     return Ok(response);
                 }
                 Ok(None) => {
@@ -937,6 +1028,8 @@ async fn forward_endpoint(
                     tool_calls: Vec::new(),
                     tool_calls_json: None,
                     error_msg: Some(msg.clone()),
+                    request_headers: captured_request_headers,
+                    response_headers: Vec::new(),
                     raw_sse_chunks: Vec::new(),
                     raw_sse_truncated: false,
                     malformed_sse_chunks: 0,
@@ -993,6 +1086,8 @@ async fn forward_endpoint(
                     tool_calls: Vec::new(),
                     tool_calls_json: None,
                     error_msg: Some(msg.clone()),
+                    request_headers: captured_request_headers,
+                    response_headers: Vec::new(),
                     raw_sse_chunks: Vec::new(),
                     raw_sse_truncated: false,
                     malformed_sse_chunks: 0,
@@ -1065,6 +1160,23 @@ async fn forward_endpoint(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("text/event-stream; charset=utf-8")
             .to_string();
+        let mut resp_headers_map = HeaderMap::new();
+        if let Some(ct) = content_type {
+            resp_headers_map.insert(header::CONTENT_TYPE, ct);
+        } else {
+            resp_headers_map.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream; charset=utf-8"),
+            );
+        }
+        resp_headers_map.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        insert_header_safe(&mut resp_headers_map, "x-accel-buffering", "no");
+        insert_header_safe(&mut resp_headers_map, HEADER_TRACE_ID, &trace_id);
+        insert_header_safe(&mut resp_headers_map, HEADER_BACKEND, &backend_name);
+        insert_header_safe(&mut resp_headers_map, HEADER_MODEL, &resolved_model);
+        insert_header_safe(&mut resp_headers_map, HEADER_CACHE, cache_header);
+        let captured_response_headers = capture_response_headers(&resp_headers_map);
+
         let cache_write = cache_key.map(|key| CacheWriteSpec {
             cache_key: key,
             max_entries: state.config.cache.max_entries,
@@ -1080,6 +1192,8 @@ async fn forward_endpoint(
             endpoint: path.to_string(),
             status_code: status.as_u16(),
             request_json,
+            request_headers: captured_request_headers,
+            response_headers: captured_response_headers,
             cache_write,
         };
         let tee_stream = SseTeeStream::new(
@@ -1092,21 +1206,7 @@ async fn forward_endpoint(
 
         let mut response = Response::new(Body::from_stream(tee_stream));
         *response.status_mut() = status;
-        let headers = response.headers_mut();
-        if let Some(ct) = content_type {
-            headers.insert(header::CONTENT_TYPE, ct);
-        } else {
-            headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/event-stream; charset=utf-8"),
-            );
-        }
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        insert_header_safe(headers, "x-accel-buffering", "no");
-        insert_header_safe(headers, HEADER_TRACE_ID, &trace_id);
-        insert_header_safe(headers, HEADER_BACKEND, &backend_name);
-        insert_header_safe(headers, HEADER_MODEL, &resolved_model);
-        insert_header_safe(headers, HEADER_CACHE, cache_header);
+        *response.headers_mut() = resp_headers_map;
 
         return Ok(response);
     }
@@ -1137,6 +1237,28 @@ async fn forward_endpoint(
     let total_ms = elapsed.as_secs_f64() * 1000.0;
     let ttft_header_ms = elapsed.as_millis();
 
+    let mut resp_headers_map = HeaderMap::new();
+    if let Some(ct) = content_type.clone() {
+        resp_headers_map.insert(header::CONTENT_TYPE, ct);
+    } else {
+        resp_headers_map.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+    }
+    insert_header_safe(&mut resp_headers_map, HEADER_TRACE_ID, &trace_id);
+    insert_header_safe(&mut resp_headers_map, HEADER_BACKEND, &backend_name);
+    insert_header_safe(&mut resp_headers_map, HEADER_MODEL, &resolved_model);
+    insert_header_safe(&mut resp_headers_map, HEADER_CACHE, cache_header);
+    if status.is_success() {
+        insert_header_safe(
+            &mut resp_headers_map,
+            HEADER_TTFT_MS,
+            &ttft_header_ms.to_string(),
+        );
+    }
+    let captured_response_headers = capture_response_headers(&resp_headers_map);
+
     let trace = build_non_streaming_trace(NonStreamingTraceInput {
         trace_id: trace_id.clone(),
         backend: backend_name.clone(),
@@ -1147,6 +1269,8 @@ async fn forward_endpoint(
         total_ms,
         prompt_bytes,
         request_json,
+        request_headers: captured_request_headers,
+        response_headers: captured_response_headers,
         resp_bytes: &resp_bytes,
     });
 
@@ -1193,22 +1317,7 @@ async fn forward_endpoint(
 
     let mut response = Response::new(Body::from(resp_bytes));
     *response.status_mut() = status;
-    let headers = response.headers_mut();
-    if let Some(ct) = content_type {
-        headers.insert(header::CONTENT_TYPE, ct);
-    } else {
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-    }
-    insert_header_safe(headers, HEADER_TRACE_ID, &trace_id);
-    insert_header_safe(headers, HEADER_BACKEND, &backend_name);
-    insert_header_safe(headers, HEADER_MODEL, &resolved_model);
-    insert_header_safe(headers, HEADER_CACHE, cache_header);
-    if status.is_success() {
-        insert_header_safe(headers, HEADER_TTFT_MS, &ttft_header_ms.to_string());
-    }
+    *response.headers_mut() = resp_headers_map;
 
     Ok(response)
 }
@@ -1223,6 +1332,8 @@ struct NonStreamingTraceInput<'a> {
     total_ms: f64,
     prompt_bytes: usize,
     request_json: String,
+    request_headers: Vec<(String, String)>,
+    response_headers: Vec<(String, String)>,
     resp_bytes: &'a [u8],
 }
 
@@ -1326,6 +1437,8 @@ fn build_non_streaming_trace(input: NonStreamingTraceInput<'_>) -> CompletedTrac
         tool_calls,
         tool_calls_json,
         error_msg,
+        request_headers: input.request_headers,
+        response_headers: input.response_headers,
         raw_sse_chunks: Vec::new(),
         raw_sse_truncated: false,
         malformed_sse_chunks: 0,
@@ -1445,6 +1558,43 @@ fn insert_header_safe(headers: &mut axum::http::HeaderMap, name: &'static str, v
     }
 }
 
+fn capture_request_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let key = name.as_str().to_string();
+            let redacted = matches!(
+                key.as_str(),
+                "authorization" | "proxy-authorization" | "cookie" | "x-api-key"
+            );
+            let val = if redacted {
+                "[REDACTED]".to_string()
+            } else {
+                value
+                    .to_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|_| "<binary>".to_string())
+            };
+            (key, val)
+        })
+        .collect()
+}
+
+fn capture_response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                value
+                    .to_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|_| "<binary>".to_string()),
+            )
+        })
+        .collect()
+}
+
 fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1488,6 +1638,8 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             status_code: 200,
             request_json: "{}".to_string(),
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
             cache_write: None,
         };
 
@@ -1538,6 +1690,8 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             status_code: 200,
             request_json: "{}".to_string(),
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
             cache_write: None,
         };
 
@@ -1584,6 +1738,8 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             status_code: 200,
             request_json: "{}".to_string(),
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
             cache_write: None,
         };
 

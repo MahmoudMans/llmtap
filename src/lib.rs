@@ -7,6 +7,7 @@ pub mod proxy;
 pub mod router;
 pub mod sse;
 pub mod storage;
+pub mod tui;
 
 pub use config::{BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget};
 pub use error::{LlmtapError, Result};
@@ -32,3 +33,4 @@ pub use storage::{
     CacheStats, CachedResponseMeta, Storage, StoredTrace, TraceQuery, HEADER_CACHE_BYPASS,
     HEADER_CACHE_FORCE,
 };
+pub use tui::{DetailTab, InputMode, StatusToast, TuiApp, MAX_TUI_TRACES};
