@@ -1,1 +1,8 @@
 /target
+*.db
+*.db-wal
+*.db-shm
+llmtap.toml
+ab-report.md
+ab-results.json
+*.log

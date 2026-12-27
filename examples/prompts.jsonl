@@ -1,0 +1,6 @@
+{"id": "summarize_panic", "messages": [{"role": "system", "content": "Answer concisely."}, {"role": "user", "content": "Summarize why a Rust slice index out of bounds panic happens in two lines."}]}
+{"id": "json_extract", "messages": [{"role": "user", "content": "Return JSON with keys name and age for Ada, 36."}], "expect_json": true}
+{"id": "tool_weather", "messages": [{"role": "user", "content": "Call get_weather for Tunis."}], "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Fetch current weather for a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}}}], "expect_tool": "get_weather"}
+{"id": "tool_calc", "messages": [{"role": "user", "content": "Use calculate to compute 14 * 7."}], "tools": [{"type": "function", "function": {"name": "calculate", "description": "Evaluate an arithmetic expression.", "parameters": {"type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]}}}], "expect_tool": "calculate"}
+{"id": "json_status", "messages": [{"role": "user", "content": "Return a JSON object with fields status (ok) and count (3)."}], "expect_json": true}
+{"id": "short_code", "prompt": "Write a one-line Rust sum of a Vec<i32>."}

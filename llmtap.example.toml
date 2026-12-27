@@ -1,0 +1,31 @@
+[server]
+bind = "127.0.0.1:8080"
+
+[cache]
+mode = "deterministic"      # "deterministic" | "all" | "off"
+db_path = "./llmtap.db"
+max_entries = 5000
+ttl_secs = 604800           # 7 days
+
+[[backends]]
+name = "ollama"
+base_url = "http://127.0.0.1:11434"
+health_path = "/api/tags"
+timeout_ms = 60000
+
+[[backends]]
+name = "llamacpp"
+base_url = "http://127.0.0.1:8081"
+health_path = "/health"
+timeout_ms = 60000
+
+[[routes]]
+alias = "fast"
+primary = { backend = "ollama", model = "qwen2.5:1.5b" }
+fallback = [{ backend = "llamacpp", model = "default" }]
+
+[[routes]]
+alias = "auto"
+max_prompt_chars = 600
+short_target = { backend = "ollama", model = "qwen2.5:1.5b" }
+long_target = { backend = "ollama", model = "qwen2.5:7b" }
