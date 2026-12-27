@@ -1056,6 +1056,117 @@ async fn streaming_repeated_tool_name_reused_zero_index_and_empty_data_keepalive
 }
 
 #[tokio::test]
+async fn streaming_reused_zero_index_fragmented_idless_continuations_e2e() {
+    let full_sse = concat!(
+        "data: {\"id\":\"reuse-1\",\"model\":\"reuse\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"id\":\"reuse-1\",\"model\":\"reuse\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n\n",
+        "data: {\"id\":\"reuse-1\",\"model\":\"reuse\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Tunis\\\"}\"}}]}}]}\n\n",
+        "data: {\"id\":\"reuse-1\",\"model\":\"reuse\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{\\\"tz\\\":\"}}]}}]}\n\n",
+        "data: {\"id\":\"reuse-1\",\"model\":\"reuse\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Africa/\"}}]}}]}\n\n",
+        "data: {\"id\":\"reuse-1\",\"model\":\"reuse\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"Tunis\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let expected = full_sse.as_bytes().to_vec();
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind reuse upstream");
+    let upstream_addr = listener.local_addr().expect("addr");
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let body = expected.clone();
+            async move {
+                let chunks: Vec<_> = body
+                    .chunks(13)
+                    .map(|c| Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(c)))
+                    .collect();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .body(Body::from_stream(stream::iter(chunks)))
+                    .expect("sse response")
+            }
+        }),
+    );
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let (proxy, state) = spawn_proxy_server_with_state(build_streaming_test_config(
+        format!("http://{upstream_addr}"),
+        "reuse",
+    ))
+    .await
+    .expect("proxy starts");
+
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Call two tools reusing index 0"}]
+        }))
+        .send()
+        .await
+        .expect("request succeeds");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let trace_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id")
+        .to_string();
+    let body = resp.bytes().await.expect("body");
+    assert_eq!(body.as_ref(), full_sse.as_bytes());
+
+    let trace = state.find_trace(&trace_id).expect("trace committed");
+    assert!(trace.saw_done);
+    assert_eq!(trace.malformed_sse_chunks, 0);
+    assert!(trace.has_tool_calls);
+    assert_eq!(trace.tool_calls.len(), 2);
+
+    assert_eq!(trace.tool_calls[0].index, 0);
+    assert_eq!(trace.tool_calls[0].id, "call_a");
+    assert_eq!(trace.tool_calls[0].function.name, "get_weather");
+    assert!(trace.tool_calls[0].arguments_valid_json);
+    assert_eq!(
+        trace.tool_calls[0].function.parsed_arguments,
+        Some(json!({"city": "Tunis"}))
+    );
+
+    assert_eq!(trace.tool_calls[1].index, 1);
+    assert_eq!(trace.tool_calls[1].id, "call_b");
+    assert_eq!(trace.tool_calls[1].function.name, "get_time");
+    assert!(trace.tool_calls[1].arguments_valid_json);
+    assert_eq!(
+        trace.tool_calls[1].function.parsed_arguments,
+        Some(json!({"tz": "Africa/Tunis"}))
+    );
+
+    let tool_calls_json = trace
+        .tool_calls_json
+        .as_deref()
+        .expect("tool_calls_json populated");
+    let parsed: Value = serde_json::from_str(tool_calls_json).expect("valid tool_calls_json");
+    assert_eq!(parsed[0]["function"]["parsed_arguments"]["city"], "Tunis");
+    assert_eq!(
+        parsed[1]["function"]["parsed_arguments"]["tz"],
+        "Africa/Tunis"
+    );
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    let _ = tx.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
 async fn streaming_concurrent_parallel_streams_preserve_isolation_and_zero_buffering() {
     let mock = spawn_mock_server(MockServerConfig {
         bind: "127.0.0.1:0".to_string(),

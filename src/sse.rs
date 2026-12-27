@@ -477,6 +477,7 @@ struct ToolCallBuilder {
     call_type: String,
     function_name: String,
     function_arguments: String,
+    origin_index: Option<u64>,
 }
 
 /// Completed telemetry and reassembled output produced by [`SseCollector`] on stream end.
@@ -515,6 +516,13 @@ pub struct SseCollector {
     itl_samples_ms: Vec<f64>,
     assembled_text: String,
     tool_call_builders: BTreeMap<usize, ToolCallBuilder>,
+    /// Maps an upstream `delta.tool_calls[*].index` to its currently active builder slot so
+    /// continuation chunks omitting `id` keep appending to the remapped slot when a backend
+    /// reuses `index: 0` across distinct tool calls.
+    active_tool_slots: BTreeMap<u64, usize>,
+    /// Most recently updated slot in `tool_call_builders` (used when both `index` and `id`
+    /// are omitted).
+    last_tool_slot: Option<usize>,
     upstream_prompt_tokens: Option<u64>,
     upstream_completion_tokens: Option<u64>,
     finish_reason: Option<String>,
@@ -535,6 +543,8 @@ impl SseCollector {
             itl_samples_ms: Vec::new(),
             assembled_text: String::new(),
             tool_call_builders: BTreeMap::new(),
+            active_tool_slots: BTreeMap::new(),
+            last_tool_slot: None,
             upstream_prompt_tokens: None,
             upstream_completion_tokens: None,
             finish_reason: None,
@@ -763,6 +773,85 @@ impl SseCollector {
         }
     }
 
+    fn next_free_tool_slot(&self) -> usize {
+        match self.tool_call_builders.keys().next_back().copied() {
+            None => 0,
+            Some(last) if last < usize::MAX => last + 1,
+            Some(_) => (0usize..)
+                .find(|k| !self.tool_call_builders.contains_key(k))
+                .unwrap_or(0),
+        }
+    }
+
+    fn resolve_tool_call_slot(&mut self, requested_index: Option<u64>, id: &str) -> usize {
+        if let Some(requested) = requested_index {
+            let slot = if !id.is_empty() {
+                if let Some((&existing_slot, _)) =
+                    self.tool_call_builders.iter().find(|(_, b)| b.id == id)
+                {
+                    existing_slot
+                } else if let Some(&mapped_slot) = self.active_tool_slots.get(&requested) {
+                    let slot_taken = self
+                        .tool_call_builders
+                        .get(&mapped_slot)
+                        .is_some_and(|existing| !existing.id.is_empty());
+                    if slot_taken {
+                        // Some local servers (e.g., Ollama OpenAI-compat) reuse `index: 0` across
+                        // distinct tool calls. Allocate the next free slot instead of corrupting
+                        // the previous call, and remember the active remapping for continuation
+                        // chunks that omit `id`.
+                        self.next_free_tool_slot()
+                    } else {
+                        mapped_slot
+                    }
+                } else if let Ok(direct) = usize::try_from(requested) {
+                    let slot_taken = self
+                        .tool_call_builders
+                        .get(&direct)
+                        .is_some_and(|existing| {
+                            !existing.id.is_empty()
+                                || existing.origin_index.is_some_and(|orig| orig != requested)
+                        });
+                    if slot_taken {
+                        self.next_free_tool_slot()
+                    } else {
+                        direct
+                    }
+                } else {
+                    self.next_free_tool_slot()
+                }
+            } else if let Some(&mapped_slot) = self.active_tool_slots.get(&requested) {
+                mapped_slot
+            } else if let Ok(direct) = usize::try_from(requested) {
+                let slot_taken = self
+                    .tool_call_builders
+                    .get(&direct)
+                    .is_some_and(|existing| {
+                        existing.origin_index.is_some_and(|orig| orig != requested)
+                    });
+                if slot_taken {
+                    self.next_free_tool_slot()
+                } else {
+                    direct
+                }
+            } else {
+                self.next_free_tool_slot()
+            };
+            self.active_tool_slots.insert(requested, slot);
+            slot
+        } else if !id.is_empty() {
+            if let Some((&existing_slot, _)) =
+                self.tool_call_builders.iter().find(|(_, b)| b.id == id)
+            {
+                existing_slot
+            } else {
+                self.next_free_tool_slot()
+            }
+        } else {
+            self.last_tool_slot.unwrap_or(0)
+        }
+    }
+
     fn merge_tool_call_delta(&mut self, tc: &Value) -> bool {
         let Some(obj) = tc.as_object() else {
             return false;
@@ -791,52 +880,14 @@ impl SseCollector {
             return false;
         }
 
-        let index = if let Some(idx) = obj.get("index").and_then(Value::as_u64) {
-            let requested = idx as usize;
-            if !id.is_empty()
-                && self
-                    .tool_call_builders
-                    .get(&requested)
-                    .is_some_and(|existing| !existing.id.is_empty() && existing.id != id)
-            {
-                // Some local servers (e.g., Ollama OpenAI-compat) reuse `index: 0` across distinct
-                // tool calls. Match by `id` or allocate the next free slot instead of corrupting
-                // the previous call.
-                self.tool_call_builders
-                    .iter()
-                    .find(|(_, b)| b.id == id)
-                    .map(|(&existing_idx, _)| existing_idx)
-                    .unwrap_or_else(|| {
-                        self.tool_call_builders
-                            .keys()
-                            .next_back()
-                            .map(|last| last + 1)
-                            .unwrap_or(0)
-                    })
-            } else {
-                requested
-            }
-        } else if !id.is_empty() {
-            if let Some((&existing_idx, _)) =
-                self.tool_call_builders.iter().find(|(_, b)| b.id == id)
-            {
-                existing_idx
-            } else {
-                self.tool_call_builders
-                    .keys()
-                    .next_back()
-                    .map(|last| last + 1)
-                    .unwrap_or(0)
-            }
-        } else {
-            self.tool_call_builders
-                .keys()
-                .next_back()
-                .copied()
-                .unwrap_or(0)
-        };
+        let requested_index = obj.get("index").and_then(Value::as_u64);
+        let index = self.resolve_tool_call_slot(requested_index, id);
+        self.last_tool_slot = Some(index);
 
         let entry = self.tool_call_builders.entry(index).or_default();
+        if entry.origin_index.is_none() {
+            entry.origin_index = requested_index;
+        }
         let mut changed = false;
         if !id.is_empty() && entry.id.is_empty() {
             entry.id.push_str(id);
@@ -1538,5 +1589,299 @@ mod tests {
         assert_eq!(tc1.function.name, "get_time");
         assert!(tc1.arguments_valid_json);
         assert_eq!(tc1.function.parsed_arguments, Some(json!({"tz": "UTC"})));
+    }
+
+    #[test]
+    fn collector_routes_idless_continuation_chunks_to_remapped_reused_index_slot() {
+        let start = Instant::now();
+        let mut collector = SseCollector::new(start, 64);
+
+        let frames = [
+            // First tool call at index 0 with standard id-less continuation chunks.
+            (
+                80u64,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_a",
+                                "type": "function",
+                                "function": { "name": "get_weather", "arguments": "" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            (
+                100,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": { "arguments": "{\"city\":" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            (
+                120,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": { "arguments": "\"Tunis\"}" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            // Second tool call reusing index 0 with new id "call_b", followed by multiple
+            // continuation chunks omitting id (and one with empty id "").
+            (
+                140,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_b",
+                                "type": "function",
+                                "function": { "name": "get_", "arguments": "" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            (
+                160,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": { "name": "time", "arguments": "{\"tz\":" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            (
+                180,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "",
+                                "function": { "arguments": "\"Africa/" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": { "arguments": "Tunis\"}" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            // Third tool call reusing index 0 again, with id-less continuation chunk.
+            (
+                220,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_c",
+                                "type": "function",
+                                "function": { "name": "convert_temp", "arguments": "{\"value\":" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            (
+                240,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": { "arguments": "24,\"unit\":\"C\"}" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            // Fourth tool call using explicit index 1 (which collides with slot 1 owned by call_b),
+            // followed by an id-less continuation chunk carrying index 1.
+            (
+                260,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 1,
+                                "id": "call_d",
+                                "type": "function",
+                                "function": { "name": "notify", "arguments": "{\"ok\":" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            (
+                280,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 1,
+                                "function": { "arguments": "true}" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+        ];
+
+        for (ms, payload) in frames {
+            let raw = format!("data: {payload}\n\n");
+            collector.push_chunk_at(raw.as_bytes(), start + Duration::from_millis(ms));
+        }
+        collector.push_chunk_at(b"data: [DONE]\n\n", start + Duration::from_millis(290));
+
+        let summary = collector.finish_at(start + Duration::from_millis(290));
+        assert_eq!(summary.tool_calls.len(), 4);
+
+        let tc0 = &summary.tool_calls[0];
+        assert_eq!(tc0.index, 0);
+        assert_eq!(tc0.id, "call_a");
+        assert_eq!(tc0.function.name, "get_weather");
+        assert!(tc0.arguments_valid_json);
+        assert_eq!(
+            tc0.function.parsed_arguments,
+            Some(json!({"city": "Tunis"}))
+        );
+
+        let tc1 = &summary.tool_calls[1];
+        assert_eq!(tc1.index, 1);
+        assert_eq!(tc1.id, "call_b");
+        assert_eq!(tc1.function.name, "get_time");
+        assert!(tc1.arguments_valid_json);
+        assert_eq!(
+            tc1.function.parsed_arguments,
+            Some(json!({"tz": "Africa/Tunis"}))
+        );
+
+        let tc2 = &summary.tool_calls[2];
+        assert_eq!(tc2.index, 2);
+        assert_eq!(tc2.id, "call_c");
+        assert_eq!(tc2.function.name, "convert_temp");
+        assert!(tc2.arguments_valid_json);
+        assert_eq!(
+            tc2.function.parsed_arguments,
+            Some(json!({"value": 24, "unit": "C"}))
+        );
+
+        let tc3 = &summary.tool_calls[3];
+        assert_eq!(tc3.index, 3);
+        assert_eq!(tc3.id, "call_d");
+        assert_eq!(tc3.function.name, "notify");
+        assert!(tc3.arguments_valid_json);
+        assert_eq!(tc3.function.parsed_arguments, Some(json!({"ok": true})));
+    }
+
+    #[test]
+    fn collector_handles_reused_index_switchback_idless_collision_and_u64_max_index() {
+        // 1. Switching back to an earlier tool call on a reused index by repeating its id
+        //    updates the active remapping so subsequent id-less chunks follow it, and a new
+        //    id-less index 1 call does not clobber slot 1 owned by remapped index 0.
+        let start = Instant::now();
+        let mut collector = SseCollector::new(start, 32);
+        let frames = [
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"fn_a","arguments":"{\"a\":"}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_b","type":"function","function":{"name":"fn_b","arguments":"{\"b\":"}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"2}"}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"arguments":"1"}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}}]}),
+            // New tool call with index 1 and no id must not clobber slot 1 (owned by call_b from index 0).
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"type":"function","function":{"name":"fn_c","arguments":"{\"c\":"}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"3}"}}]}}]}),
+        ];
+        for (i, payload) in frames.into_iter().enumerate() {
+            let raw = format!("data: {payload}\n\n");
+            collector.push_chunk_at(
+                raw.as_bytes(),
+                start + Duration::from_millis(50 + i as u64 * 10),
+            );
+        }
+        let summary = collector.finish_at(start + Duration::from_millis(150));
+        assert_eq!(summary.tool_calls.len(), 3);
+        assert_eq!(summary.tool_calls[0].id, "call_a");
+        assert_eq!(
+            summary.tool_calls[0].function.parsed_arguments,
+            Some(json!({"a": 1}))
+        );
+        assert_eq!(summary.tool_calls[1].id, "call_b");
+        assert_eq!(
+            summary.tool_calls[1].function.parsed_arguments,
+            Some(json!({"b": 2}))
+        );
+        assert_eq!(summary.tool_calls[2].function.name, "fn_c");
+        assert_eq!(
+            summary.tool_calls[2].function.parsed_arguments,
+            Some(json!({"c": 3}))
+        );
+
+        // 2. Reused u64::MAX index must never overflow usize when allocating a new slot.
+        let mut max_collector = SseCollector::new(start, 16);
+        let max_idx = u64::MAX;
+        let max_frames = [
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":max_idx,"id":"max_1","type":"function","function":{"name":"f1","arguments":"{\"k\":1}"}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":max_idx,"id":"max_2","type":"function","function":{"name":"f2","arguments":"{\"k\":"}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":max_idx,"function":{"arguments":"2}"}}]}}]}),
+        ];
+        for payload in max_frames {
+            let raw = format!("data: {payload}\n\n");
+            max_collector.push_chunk_at(raw.as_bytes(), start + Duration::from_millis(10));
+        }
+        let max_summary = max_collector.finish_at(start + Duration::from_millis(20));
+        assert_eq!(max_summary.tool_calls.len(), 2);
+        let f1 = max_summary
+            .tool_calls
+            .iter()
+            .find(|c| c.id == "max_1")
+            .expect("max_1 present");
+        let f2 = max_summary
+            .tool_calls
+            .iter()
+            .find(|c| c.id == "max_2")
+            .expect("max_2 present");
+        assert_eq!(f1.function.parsed_arguments, Some(json!({"k": 1})));
+        assert_eq!(f2.function.parsed_arguments, Some(json!({"k": 2})));
     }
 }
