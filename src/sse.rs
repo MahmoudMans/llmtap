@@ -522,8 +522,16 @@ impl SseCollector {
         let tok_per_sec = if completion_tokens > 0 {
             let gen_secs = self
                 .first_token_at
-                .map(|first| finished_at.saturating_duration_since(first).as_secs_f64())
-                .filter(|&s| s > 0.001)
+                .and_then(|first| {
+                    let end = self.last_token_at.unwrap_or(finished_at);
+                    let span = end.saturating_duration_since(first).as_secs_f64();
+                    if span > 0.001 {
+                        Some(span)
+                    } else {
+                        let tail = finished_at.saturating_duration_since(first).as_secs_f64();
+                        (tail > 0.001).then_some(tail)
+                    }
+                })
                 .unwrap_or_else(|| {
                     finished_at
                         .saturating_duration_since(self.req_start)
@@ -1152,6 +1160,73 @@ mod tests {
         assert_eq!(
             calls[0].function.parsed_arguments,
             Some(json!({"city": "Tunis"}))
+        );
+    }
+
+    #[test]
+    fn collector_handles_omitted_tool_index_object_arguments_and_trailing_eof_lag() {
+        let start = Instant::now();
+        let mut collector = SseCollector::new(start, 32);
+
+        // Backend omits `index` and emits JSON-object `arguments` (Ollama quirk)
+        let chunk1 = format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "id": "call_no_idx_1",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": { "city": "Tunis" }
+                            }
+                        }]
+                    }
+                }]
+            })
+        );
+        let chunk2 = format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "id": "call_no_idx_2",
+                            "function": {
+                                "name": "ping",
+                                "arguments": "{\"ok\":true}"
+                            }
+                        }]
+                    }
+                }]
+            })
+        );
+
+        collector.push_chunk_at(chunk1.as_bytes(), start + Duration::from_millis(50));
+        collector.push_chunk_at(chunk2.as_bytes(), start + Duration::from_millis(150));
+        // Simulate a 2-second lag before upstream TCP EOF after last token
+        let summary = collector.finish_at(start + Duration::from_millis(2150));
+
+        assert_eq!(summary.tool_calls.len(), 2);
+        assert_eq!(summary.tool_calls[0].index, 0);
+        assert_eq!(summary.tool_calls[0].call_type, "function");
+        assert!(summary.tool_calls[0].arguments_valid_json);
+        assert_eq!(
+            summary.tool_calls[0].function.parsed_arguments,
+            Some(json!({"city": "Tunis"}))
+        );
+        assert_eq!(summary.tool_calls[1].index, 1);
+        assert_eq!(summary.tool_calls[1].function.name, "ping");
+        assert!(summary.tool_calls[1].arguments_valid_json);
+
+        // Generation span is 100ms (50ms -> 150ms), NOT 2100ms; tok/s must reflect ~100ms span.
+        let tps = summary.tok_per_sec.expect("tok/s");
+        let expected_tps = summary.completion_tokens as f64 / 0.100;
+        assert!(
+            (tps - expected_tps).abs() < 1e-6,
+            "expected tok/s={expected_tps}, got {tps}"
         );
     }
 }
