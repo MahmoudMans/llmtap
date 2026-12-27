@@ -1,3 +1,7 @@
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Single incremental event parsed from an OpenAI-compatible Server-Sent Events stream.
@@ -224,8 +228,496 @@ impl SseParser {
     }
 }
 
+/// Function details inside a reassembled OpenAI tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssembledToolFunction {
+    pub name: String,
+    /// Raw concatenated argument string emitted by the model.
+    pub arguments: String,
+    /// Parsed JSON value when `arguments` is valid JSON.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsed_arguments: Option<Value>,
+}
+
+/// Complete tool call reassembled from fragmented streaming `delta.tool_calls` (or extracted from
+/// a non-streaming response).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssembledToolCall {
+    pub index: usize,
+    pub id: String,
+    #[serde(rename = "type")]
+    pub call_type: String,
+    pub function: AssembledToolFunction,
+    /// Indicates whether `function.arguments` parses as valid JSON.
+    pub arguments_valid_json: bool,
+}
+
+impl AssembledToolCall {
+    pub fn from_parts(
+        index: usize,
+        id: String,
+        call_type: String,
+        name: String,
+        arguments: String,
+    ) -> Self {
+        let parsed_arguments = serde_json::from_str::<Value>(&arguments).ok();
+        let arguments_valid_json = parsed_arguments.is_some();
+        let resolved_type = if call_type.is_empty() {
+            "function".to_string()
+        } else {
+            call_type
+        };
+
+        Self {
+            index,
+            id,
+            call_type: resolved_type,
+            function: AssembledToolFunction {
+                name,
+                arguments,
+                parsed_arguments,
+            },
+            arguments_valid_json,
+        }
+    }
+
+    /// Pretty-prints valid JSON arguments for inspection, falling back to raw arguments if invalid.
+    pub fn pretty_arguments(&self) -> String {
+        match &self.function.parsed_arguments {
+            Some(val) => serde_json::to_string_pretty(val)
+                .unwrap_or_else(|_| self.function.arguments.clone()),
+            None => self.function.arguments.clone(),
+        }
+    }
+}
+
+/// Extracts complete tool calls from a non-streaming OpenAI chat completion JSON payload.
+pub fn extract_non_streaming_tool_calls(response: &Value) -> Vec<AssembledToolCall> {
+    let Some(items) = response
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, item)| {
+            let obj = item.as_object()?;
+            let index = obj
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(pos);
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let call_type = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("function")
+                .to_string();
+            let func = obj.get("function").and_then(Value::as_object);
+            let name = func
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let arguments = match func.and_then(|f| f.get("arguments")) {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) if !other.is_null() => serde_json::to_string(other).unwrap_or_default(),
+                _ => String::new(),
+            };
+            Some(AssembledToolCall::from_parts(
+                index, id, call_type, name, arguments,
+            ))
+        })
+        .collect()
+}
+
+/// Estimates token count from UTF-8 byte length (~4 bytes per token).
+pub fn estimate_tokens_from_bytes(byte_len: usize) -> u64 {
+    if byte_len == 0 {
+        0
+    } else {
+        (byte_len as u64).div_ceil(4).max(1)
+    }
+}
+
+/// Computes a linear-interpolated (R-7) percentile for `p` in `[0.0, 1.0]` over finite samples.
+pub fn compute_percentile(samples: &[f64], p: f64) -> Option<f64> {
+    let mut finite: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return None;
+    }
+    finite.sort_by(f64::total_cmp);
+    let clamped = p.clamp(0.0, 1.0);
+    let idx = clamped * (finite.len() - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - lo as f64;
+    Some(finite[lo] + frac * (finite[hi] - finite[lo]))
+}
+
+#[derive(Debug, Default)]
+struct ToolCallBuilder {
+    id: String,
+    call_type: String,
+    function_name: String,
+    function_arguments: String,
+}
+
+/// Completed telemetry and reassembled output produced by [`SseCollector`] on stream end.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SseSummary {
+    pub ttft_ms: Option<f64>,
+    pub total_ms: f64,
+    pub itl_p50_ms: Option<f64>,
+    pub itl_p95_ms: Option<f64>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub usage_estimated: bool,
+    pub tok_per_sec: Option<f64>,
+    pub assembled_text: String,
+    pub tool_calls: Vec<AssembledToolCall>,
+    pub tool_calls_json: Option<String>,
+    pub has_tool_calls: bool,
+    pub finish_reason: Option<String>,
+    pub response_id: Option<String>,
+    pub response_model: Option<String>,
+    pub token_chunk_count: usize,
+    pub event_count: usize,
+    pub malformed_chunks: usize,
+    pub saw_done: bool,
+}
+
+/// Streaming telemetry collector combining [`SseParser`], exact TTFT/ITL timing, token accounting,
+/// and fragmented `delta.tool_calls` reassembly.
+#[derive(Debug)]
+pub struct SseCollector {
+    parser: SseParser,
+    req_start: Instant,
+    prompt_bytes: usize,
+    first_token_at: Option<Instant>,
+    last_token_at: Option<Instant>,
+    itl_samples_ms: Vec<f64>,
+    assembled_text: String,
+    tool_call_builders: BTreeMap<usize, ToolCallBuilder>,
+    upstream_prompt_tokens: Option<u64>,
+    upstream_completion_tokens: Option<u64>,
+    finish_reason: Option<String>,
+    response_id: Option<String>,
+    response_model: Option<String>,
+    token_chunk_count: usize,
+    event_count: usize,
+}
+
+impl SseCollector {
+    pub fn new(req_start: Instant, prompt_bytes: usize) -> Self {
+        Self {
+            parser: SseParser::new(),
+            req_start,
+            prompt_bytes,
+            first_token_at: None,
+            last_token_at: None,
+            itl_samples_ms: Vec::new(),
+            assembled_text: String::new(),
+            tool_call_builders: BTreeMap::new(),
+            upstream_prompt_tokens: None,
+            upstream_completion_tokens: None,
+            finish_reason: None,
+            response_id: None,
+            response_model: None,
+            token_chunk_count: 0,
+            event_count: 0,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.parser.is_done()
+    }
+
+    /// Returns TTFT in milliseconds once the first token-bearing chunk has been observed.
+    pub fn ttft_ms(&self) -> Option<f64> {
+        self.first_token_at
+            .map(|t| t.saturating_duration_since(self.req_start).as_secs_f64() * 1000.0)
+    }
+
+    /// Feeds a raw byte chunk stamped with `Instant::now()`.
+    pub fn push_chunk(&mut self, chunk: &[u8]) {
+        self.push_chunk_at(chunk, Instant::now());
+    }
+
+    /// Feeds a raw byte chunk stamped with an explicit `Instant` (deterministic for tests).
+    pub fn push_chunk_at(&mut self, chunk: &[u8], now: Instant) {
+        let events = self.parser.push_chunk(chunk);
+        for event in events {
+            self.handle_event(event, now);
+        }
+    }
+
+    /// Finalizes the stream using `Instant::now()` and returns the completed summary.
+    pub fn finish(self) -> SseSummary {
+        self.finish_at(Instant::now())
+    }
+
+    /// Finalizes the stream using an explicit completion timestamp.
+    pub fn finish_at(mut self, finished_at: Instant) -> SseSummary {
+        let trailing = self.parser.finish();
+        for event in trailing {
+            self.handle_event(event, finished_at);
+        }
+
+        let ttft_ms = self.ttft_ms();
+        let total_ms = finished_at
+            .saturating_duration_since(self.req_start)
+            .as_secs_f64()
+            * 1000.0;
+        let itl_p50_ms = compute_percentile(&self.itl_samples_ms, 0.50);
+        let itl_p95_ms = compute_percentile(&self.itl_samples_ms, 0.95);
+
+        let tool_calls: Vec<AssembledToolCall> = self
+            .tool_call_builders
+            .into_iter()
+            .map(|(index, b)| {
+                AssembledToolCall::from_parts(
+                    index,
+                    b.id,
+                    b.call_type,
+                    b.function_name,
+                    b.function_arguments,
+                )
+            })
+            .collect();
+        let has_tool_calls = !tool_calls.is_empty();
+        let tool_calls_json = if has_tool_calls {
+            serde_json::to_string(&tool_calls).ok()
+        } else {
+            None
+        };
+
+        let tool_output_bytes: usize = tool_calls
+            .iter()
+            .map(|tc| tc.function.name.len() + tc.function.arguments.len())
+            .sum();
+        let output_bytes = self.assembled_text.len() + tool_output_bytes;
+        let est_prompt = estimate_tokens_from_bytes(self.prompt_bytes);
+        let est_completion = if output_bytes > 0 {
+            estimate_tokens_from_bytes(output_bytes)
+        } else {
+            self.token_chunk_count as u64
+        };
+
+        let (prompt_tokens, completion_tokens, usage_estimated) =
+            match (self.upstream_prompt_tokens, self.upstream_completion_tokens) {
+                (Some(pt), Some(ct)) => (pt, ct, false),
+                (Some(pt), None) => (pt, est_completion, true),
+                (None, Some(ct)) => (est_prompt, ct, true),
+                (None, None) => (est_prompt, est_completion, true),
+            };
+
+        let tok_per_sec = if completion_tokens > 0 {
+            let gen_secs = self
+                .first_token_at
+                .map(|first| finished_at.saturating_duration_since(first).as_secs_f64())
+                .filter(|&s| s > 0.001)
+                .unwrap_or_else(|| {
+                    finished_at
+                        .saturating_duration_since(self.req_start)
+                        .as_secs_f64()
+                });
+            if gen_secs > 0.0 {
+                let rate = completion_tokens as f64 / gen_secs;
+                rate.is_finite().then_some(rate)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        SseSummary {
+            ttft_ms,
+            total_ms,
+            itl_p50_ms,
+            itl_p95_ms,
+            prompt_tokens,
+            completion_tokens,
+            usage_estimated,
+            tok_per_sec,
+            assembled_text: self.assembled_text,
+            tool_calls,
+            tool_calls_json,
+            has_tool_calls,
+            finish_reason: self.finish_reason,
+            response_id: self.response_id,
+            response_model: self.response_model,
+            token_chunk_count: self.token_chunk_count,
+            event_count: self.event_count,
+            malformed_chunks: self.parser.malformed_count(),
+            saw_done: self.parser.is_done(),
+        }
+    }
+
+    fn handle_event(&mut self, event: SseEvent, now: Instant) {
+        if let SseEvent::Json(val) = event {
+            self.handle_json_value(&val, now);
+        }
+    }
+
+    fn handle_json_value(&mut self, val: &Value, now: Instant) {
+        self.event_count += 1;
+
+        if self.response_id.is_none() {
+            if let Some(id) = val.get("id").and_then(Value::as_str) {
+                if !id.is_empty() {
+                    self.response_id = Some(id.to_string());
+                }
+            }
+        }
+        if self.response_model.is_none() {
+            if let Some(model) = val.get("model").and_then(Value::as_str) {
+                if !model.is_empty() {
+                    self.response_model = Some(model.to_string());
+                }
+            }
+        }
+
+        // Parse top-level `usage` even when `choices` is empty (OpenAI `include_usage: true`).
+        if let Some(usage) = val.get("usage").and_then(Value::as_object) {
+            if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                self.upstream_prompt_tokens = Some(pt);
+            }
+            if let Some(ct) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                self.upstream_completion_tokens = Some(ct);
+            }
+        }
+
+        let mut emitted_token = false;
+
+        if let Some(choice) = val
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                if !fr.is_empty() {
+                    self.finish_reason = Some(fr.to_string());
+                }
+            }
+
+            if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+                if let Some(content) = delta.get("content").and_then(Value::as_str) {
+                    if !content.is_empty() {
+                        self.assembled_text.push_str(content);
+                        emitted_token = true;
+                    }
+                }
+
+                if let Some(tc_deltas) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tc_deltas {
+                        if self.merge_tool_call_delta(tc) {
+                            emitted_token = true;
+                        }
+                    }
+                }
+            } else if let Some(text) = choice.get("text").and_then(Value::as_str) {
+                // Legacy `/v1/completions` SSE chunk
+                if !text.is_empty() {
+                    self.assembled_text.push_str(text);
+                    emitted_token = true;
+                }
+            }
+        }
+
+        if emitted_token {
+            if self.first_token_at.is_none() {
+                self.first_token_at = Some(now);
+            }
+            if let Some(prev) = self.last_token_at {
+                self.itl_samples_ms
+                    .push(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+            }
+            self.last_token_at = Some(now);
+            self.token_chunk_count += 1;
+        }
+    }
+
+    fn merge_tool_call_delta(&mut self, tc: &Value) -> bool {
+        let Some(obj) = tc.as_object() else {
+            return false;
+        };
+
+        let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+        let call_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let func_obj = obj.get("function").and_then(Value::as_object);
+        let func_name = func_obj
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let owned_args: Option<String> = match func_obj.and_then(|f| f.get("arguments")) {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(other) if !other.is_null() && !other.is_string() => {
+                serde_json::to_string(other).ok()
+            }
+            _ => None,
+        };
+
+        let has_signal = !id.is_empty()
+            || !call_type.is_empty()
+            || !func_name.is_empty()
+            || owned_args.is_some();
+        if !has_signal {
+            return false;
+        }
+
+        let index = if let Some(idx) = obj.get("index").and_then(Value::as_u64) {
+            idx as usize
+        } else if !id.is_empty() {
+            if let Some((&existing_idx, _)) =
+                self.tool_call_builders.iter().find(|(_, b)| b.id == id)
+            {
+                existing_idx
+            } else {
+                self.tool_call_builders
+                    .keys()
+                    .next_back()
+                    .map(|last| last + 1)
+                    .unwrap_or(0)
+            }
+        } else {
+            self.tool_call_builders
+                .keys()
+                .next_back()
+                .copied()
+                .unwrap_or(0)
+        };
+
+        let entry = self.tool_call_builders.entry(index).or_default();
+        if !id.is_empty() && entry.id.is_empty() {
+            entry.id.push_str(id);
+        }
+        if !call_type.is_empty() && entry.call_type.is_empty() {
+            entry.call_type.push_str(call_type);
+        }
+        if !func_name.is_empty() {
+            entry.function_name.push_str(func_name);
+        }
+        if let Some(args) = owned_args {
+            entry.function_arguments.push_str(&args);
+        }
+
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use serde_json::json;
 
@@ -369,5 +861,297 @@ mod tests {
         assert_eq!(events[1], SseEvent::Done);
         assert!(parser.is_done());
         assert_eq!(parser.malformed_count(), 1);
+    }
+
+    #[test]
+    fn compute_percentile_handles_empty_single_and_interpolated_sets() {
+        assert_eq!(compute_percentile(&[], 0.50), None);
+        assert_eq!(compute_percentile(&[f64::NAN, f64::INFINITY], 0.50), None);
+        assert_eq!(compute_percentile(&[42.0], 0.50), Some(42.0));
+        assert_eq!(compute_percentile(&[42.0], 0.95), Some(42.0));
+
+        let samples = [50.0, 10.0, 40.0, 20.0, 30.0];
+        assert!((compute_percentile(&samples, 0.50).unwrap() - 30.0).abs() < 1e-9);
+        assert!((compute_percentile(&samples, 0.95).unwrap() - 48.0).abs() < 1e-9);
+
+        let even = [10.0, 20.0, 30.0, 40.0];
+        assert!((compute_percentile(&even, 0.50).unwrap() - 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn collector_measures_exact_ttft_itl_and_prefers_upstream_usage() {
+        let start = Instant::now();
+        let mut collector = SseCollector::new(start, 40);
+
+        // Keepalive and role-only empty content MUST NOT trigger TTFT.
+        collector.push_chunk_at(b": keepalive\n\n", start + Duration::from_millis(10));
+        collector.push_chunk_at(
+            br#"data: {"id":"chatcmpl-1","model":"qwen","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}],"usage":null}"#,
+            start + Duration::from_millis(20),
+        );
+        collector.push_chunk_at(b"\n\n", start + Duration::from_millis(20));
+        assert_eq!(collector.ttft_ms(), None);
+
+        // First real content token at +80ms, then +100ms, +120ms, +150ms, +250ms
+        // ITL samples: [20, 20, 30, 100] -> p50 = 25.0, p95 = 30 + 0.85*(70) = 89.5
+        let timestamps = [80u64, 100, 120, 150, 250];
+        let words = ["Hello", " from", " local", " llmtap", "!"];
+        for (ms, word) in timestamps.into_iter().zip(words) {
+            let frame = format!(
+                "data: {}\n\n",
+                json!({
+                    "id": "chatcmpl-1",
+                    "model": "qwen",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": word },
+                        "finish_reason": Value::Null
+                    }],
+                    "usage": Value::Null
+                })
+            );
+            collector.push_chunk_at(frame.as_bytes(), start + Duration::from_millis(ms));
+        }
+
+        // Final stop chunk (empty delta) + separate OpenAI-style empty-choices usage chunk
+        collector.push_chunk_at(
+            br#"data: {"id":"chatcmpl-1","model":"qwen","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            start + Duration::from_millis(255),
+        );
+        collector.push_chunk_at(b"\n\n", start + Duration::from_millis(255));
+        collector.push_chunk_at(
+            br#"data: {"id":"chatcmpl-1","model":"qwen","choices":[],"usage":{"prompt_tokens":18,"completion_tokens":5,"total_tokens":23}}"#,
+            start + Duration::from_millis(260),
+        );
+        collector.push_chunk_at(b"\n\ndata: [DONE]\n\n", start + Duration::from_millis(260));
+
+        let summary = collector.finish_at(start + Duration::from_millis(260));
+        assert!((summary.ttft_ms.expect("ttft") - 80.0).abs() < 1e-6);
+        assert!((summary.total_ms - 260.0).abs() < 1e-6);
+        assert!((summary.itl_p50_ms.expect("itl p50") - 25.0).abs() < 1e-6);
+        assert!((summary.itl_p95_ms.expect("itl p95") - 89.5).abs() < 1e-6);
+        assert_eq!(summary.prompt_tokens, 18);
+        assert_eq!(summary.completion_tokens, 5);
+        assert!(!summary.usage_estimated);
+        assert_eq!(summary.assembled_text, "Hello from local llmtap!");
+        assert_eq!(summary.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(summary.response_id.as_deref(), Some("chatcmpl-1"));
+        assert_eq!(summary.response_model.as_deref(), Some("qwen"));
+        assert_eq!(summary.token_chunk_count, 5);
+        assert!(summary.saw_done);
+        assert!(!summary.has_tool_calls);
+        assert!(summary.tool_calls_json.is_none());
+        assert!(summary.tok_per_sec.expect("tok/s") > 20.0);
+    }
+
+    #[test]
+    fn collector_estimates_tokens_when_usage_omitted_and_supports_legacy_completions() {
+        let start = Instant::now();
+        let mut collector = SseCollector::new(start, 20); // 20 bytes -> 5 prompt tokens
+
+        // Empty text chunk must not trigger TTFT
+        collector.push_chunk_at(
+            br#"data: {"id":"cmpl-1","choices":[{"text":"","index":0,"finish_reason":null}]}"#,
+            start + Duration::from_millis(15),
+        );
+        collector.push_chunk_at(b"\n\n", start + Duration::from_millis(15));
+        assert_eq!(collector.ttft_ms(), None);
+
+        collector.push_chunk_at(
+            br#"data: {"id":"cmpl-1","choices":[{"text":"let sum","index":0,"finish_reason":null}]}"#,
+            start + Duration::from_millis(90),
+        );
+        collector.push_chunk_at(b"\n\n", start + Duration::from_millis(90));
+        collector.push_chunk_at(
+            br#"data: {"id":"cmpl-1","choices":[{"text":": i32 = nums.iter().sum();","index":0,"finish_reason":null}]}"#,
+            start + Duration::from_millis(130),
+        );
+        collector.push_chunk_at(b"\n\n", start + Duration::from_millis(130));
+        collector.push_chunk_at(
+            br#"data: {"id":"cmpl-1","choices":[{"text":"","index":0,"finish_reason":"stop"}]}"#,
+            start + Duration::from_millis(135),
+        );
+        collector.push_chunk_at(b"\n\ndata: [DONE]\n\n", start + Duration::from_millis(135));
+
+        let summary = collector.finish_at(start + Duration::from_millis(135));
+        assert!((summary.ttft_ms.expect("ttft") - 90.0).abs() < 1e-6);
+        assert!((summary.itl_p50_ms.expect("p50") - 40.0).abs() < 1e-6);
+        assert!((summary.itl_p95_ms.expect("p95") - 40.0).abs() < 1e-6);
+        assert_eq!(summary.assembled_text, "let sum: i32 = nums.iter().sum();");
+        assert!(summary.usage_estimated);
+        assert_eq!(summary.prompt_tokens, 5);
+        assert_eq!(
+            summary.completion_tokens,
+            estimate_tokens_from_bytes(summary.assembled_text.len())
+        );
+    }
+
+    #[test]
+    fn collector_reassembles_interleaved_fragmented_tool_calls_and_flags_invalid_json() {
+        let start = Instant::now();
+        let mut collector = SseCollector::new(start, 64);
+
+        let frames = [
+            (
+                85u64,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_0",
+                                "type": "function",
+                                "function": { "name": "get_", "arguments": "" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            (
+                110,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_0",
+                                    "type": "function",
+                                    "function": { "name": "weather", "arguments": "{\"city\":" }
+                                },
+                                {
+                                    "index": 1,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": { "name": "calc", "arguments": "{\"expr\":1+" }
+                                }
+                            ]
+                        }
+                    }]
+                }),
+            ),
+            (
+                135,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": { "arguments": "\"Tunis 🌍\",\"unit\":\"celsius\"}" }
+                            }]
+                        }
+                    }]
+                }),
+            ),
+            (
+                140,
+                json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": "tool_calls"
+                    }]
+                }),
+            ),
+        ];
+
+        for (ms, payload) in frames {
+            let raw = format!("data: {payload}\n\n");
+            collector.push_chunk_at(raw.as_bytes(), start + Duration::from_millis(ms));
+        }
+        collector.push_chunk_at(b"data: [DONE]\n\n", start + Duration::from_millis(140));
+
+        let summary = collector.finish_at(start + Duration::from_millis(140));
+        assert!((summary.ttft_ms.expect("ttft") - 85.0).abs() < 1e-6);
+        assert!(summary.has_tool_calls);
+        assert_eq!(summary.tool_calls.len(), 2);
+        assert!(summary.usage_estimated);
+        assert!(
+            summary.completion_tokens > 0,
+            "tool-call-only responses must still estimate completion tokens"
+        );
+
+        let tc0 = &summary.tool_calls[0];
+        assert_eq!(tc0.index, 0);
+        assert_eq!(tc0.id, "call_0");
+        assert_eq!(tc0.call_type, "function");
+        assert_eq!(tc0.function.name, "get_weather");
+        assert!(tc0.arguments_valid_json);
+        assert_eq!(
+            tc0.function.parsed_arguments,
+            Some(json!({"city": "Tunis 🌍", "unit": "celsius"}))
+        );
+        assert!(tc0.pretty_arguments().contains('\n'));
+
+        let tc1 = &summary.tool_calls[1];
+        assert_eq!(tc1.index, 1);
+        assert_eq!(tc1.id, "call_1");
+        assert_eq!(tc1.function.name, "calc");
+        assert_eq!(tc1.function.arguments, "{\"expr\":1+");
+        assert!(!tc1.arguments_valid_json);
+        assert!(tc1.function.parsed_arguments.is_none());
+        assert_eq!(tc1.pretty_arguments(), "{\"expr\":1+");
+
+        let json_str = summary.tool_calls_json.as_deref().expect("tool_calls_json");
+        let parsed: Value = serde_json::from_str(json_str).expect("valid tool_calls_json");
+        assert_eq!(
+            parsed[0]["function"]["parsed_arguments"]["city"],
+            "Tunis 🌍"
+        );
+        assert_eq!(parsed[1]["arguments_valid_json"], false);
+    }
+
+    #[test]
+    fn collector_handles_empty_stream_without_tokens_safely() {
+        let start = Instant::now();
+        let mut collector = SseCollector::new(start, 0);
+        collector.push_chunk_at(
+            br#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            start + Duration::from_millis(10),
+        );
+        collector.push_chunk_at(b"\n\ndata: [DONE]\n\n", start + Duration::from_millis(10));
+
+        let summary = collector.finish_at(start + Duration::from_millis(10));
+        assert_eq!(summary.ttft_ms, None);
+        assert_eq!(summary.itl_p50_ms, None);
+        assert_eq!(summary.itl_p95_ms, None);
+        assert_eq!(summary.completion_tokens, 0);
+        assert_eq!(summary.tok_per_sec, None);
+        assert!(summary.saw_done);
+    }
+
+    #[test]
+    fn extracts_non_streaming_tool_calls() {
+        let resp = json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": Value::Null,
+                    "tool_calls": [{
+                        "id": "call_abc",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": "{\"city\":\"Tunis\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+
+        let calls = extract_non_streaming_tool_calls(&resp);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_abc");
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert!(calls[0].arguments_valid_json);
+        assert_eq!(
+            calls[0].function.parsed_arguments,
+            Some(json!({"city": "Tunis"}))
+        );
     }
 }
