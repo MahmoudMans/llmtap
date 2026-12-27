@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod config;
 pub mod error;
+pub mod metrics;
 pub mod mock_server;
 pub mod proxy;
 pub mod router;
@@ -9,6 +10,10 @@ pub mod storage;
 
 pub use config::{BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget};
 pub use error::{LlmtapError, Result};
+pub use metrics::{
+    MetricRingBuffer, MetricsSnapshot, MetricsTracker, ModelMetrics, ModelMetricsSnapshot,
+    TraceMetricSample, DEFAULT_METRICS_CAPACITY,
+};
 pub use mock_server::{run_mock_server, spawn_mock_server, MockServerConfig, RunningServer};
 pub use proxy::{
     build_proxy_router, run_proxy_server, spawn_proxy_server, spawn_proxy_server_with_options,
