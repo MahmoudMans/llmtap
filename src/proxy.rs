@@ -24,7 +24,8 @@ use crate::config::{BackendConfig, CacheMode, Config};
 use crate::error::{LlmtapError, Result};
 use crate::mock_server::RunningServer;
 use crate::sse::{
-    estimate_tokens_from_bytes, extract_non_streaming_tool_calls, AssembledToolCall, SseCollector,
+    estimate_tokens_from_bytes, extract_non_streaming_tool_calls, select_primary_choice,
+    AssembledToolCall, SseCollector,
 };
 
 pub const HEADER_TRACE_ID: &str = "x-llmtap-trace-id";
@@ -39,6 +40,10 @@ const TRACE_BROADCAST_CAPACITY: usize = 256;
 pub const MAX_RAW_SSE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum inbound HTTP request body size accepted by the proxy (32 MiB for large local contexts).
 const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum grace period to wait for upstream HTTP EOF once `data: [DONE]` has been observed.
+/// Normal servers close chunked bodies immediately (<1ms, preserving HTTP keep-alive), while
+/// buggy servers that hang after `[DONE]` close cleanly without waiting the full 60s timeout.
+const POST_DONE_EOF_GRACE: Duration = Duration::from_millis(250);
 
 /// Complete telemetry & payload summary captured for every proxied LLM request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -285,6 +290,7 @@ struct SseTeeStream {
     upstream: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send>>,
     idle_timeout: Duration,
     idle_sleep: Pin<Box<tokio::time::Sleep>>,
+    done_deadline_armed: bool,
     collector: Option<SseCollector>,
     raw_chunks: Vec<Bytes>,
     raw_bytes_captured: usize,
@@ -309,6 +315,7 @@ impl SseTeeStream {
             upstream: Box::pin(upstream),
             idle_timeout,
             idle_sleep: Box::pin(tokio::time::sleep(idle_timeout)),
+            done_deadline_armed: false,
             collector: Some(collector),
             raw_chunks: Vec::new(),
             raw_bytes_captured: 0,
@@ -398,11 +405,22 @@ impl Stream for SseTeeStream {
             },
             Poll::Ready(Some(Ok(chunk))) => {
                 if !chunk.is_empty() {
-                    this.idle_sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + this.idle_timeout);
                     if let Some(collector) = this.collector.as_mut() {
                         collector.push_chunk(&chunk);
+                    }
+                    let saw_done = this.collector.as_ref().is_some_and(SseCollector::is_done);
+                    if saw_done {
+                        if !this.done_deadline_armed {
+                            this.done_deadline_armed = true;
+                            let grace = this.idle_timeout.min(POST_DONE_EOF_GRACE);
+                            this.idle_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + grace);
+                        }
+                    } else {
+                        this.idle_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + this.idle_timeout);
                     }
                     if !this.raw_chunks_truncated {
                         if this.raw_bytes_captured.saturating_add(chunk.len())
@@ -411,7 +429,7 @@ impl Stream for SseTeeStream {
                             this.raw_bytes_captured += chunk.len();
                             this.raw_chunks.push(chunk.clone());
                         } else {
-                            this.raw_chunks.clear();
+                            this.raw_chunks = Vec::new();
                             this.raw_chunks_truncated = true;
                         }
                     }
@@ -669,10 +687,12 @@ fn build_non_streaming_trace(input: NonStreamingTraceInput<'_>) -> CompletedTrac
 
     let assembled_text = parsed
         .as_ref()
-        .and_then(|v| {
-            v.pointer("/choices/0/message/content")
+        .and_then(select_primary_choice)
+        .and_then(|choice| {
+            choice
+                .pointer("/message/content")
                 .and_then(Value::as_str)
-                .or_else(|| v.pointer("/choices/0/text").and_then(Value::as_str))
+                .or_else(|| choice.get("text").and_then(Value::as_str))
         })
         .unwrap_or("")
         .to_string();
@@ -1070,6 +1090,59 @@ mod tests {
         assert!(trace.saw_done);
         assert!(trace.error_msg.is_none());
         assert_eq!(trace.assembled_text, "ok");
+    }
+
+    #[tokio::test]
+    async fn sse_tee_stream_caps_post_done_hang_grace_even_with_long_idle_timeout() {
+        let state = Arc::new(ProxyState::new(Config::default()));
+        let trace_id = state.next_trace_id();
+        let req_start = Instant::now();
+
+        let done_chunks = stream::iter(vec![
+            Ok::<Bytes, reqwest::Error>(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"fast-done\"}}]}\n\n",
+            )),
+            Ok::<Bytes, reqwest::Error>(Bytes::from_static(b"data: [DONE]\n\n")),
+        ]);
+        let hanging_upstream = done_chunks.chain(stream::pending());
+
+        let meta = StreamTraceMeta {
+            state: Arc::clone(&state),
+            trace_id: trace_id.clone(),
+            backend: "mock".to_string(),
+            model: "test-model".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            status_code: 200,
+            request_json: "{}".to_string(),
+        };
+
+        // Even with a 60s backend idle timeout, a post-[DONE] upstream hang must finish promptly.
+        let mut tee = SseTeeStream::new(
+            hanging_upstream,
+            SseCollector::new(req_start, 8),
+            meta,
+            Duration::from_secs(60),
+            MAX_RAW_SSE_CAPTURE_BYTES,
+        );
+
+        let elapsed = tokio::time::timeout(Duration::from_secs(2), async {
+            let start = Instant::now();
+            while let Some(item) = tee.next().await {
+                assert!(item.is_ok(), "post-[DONE] hang should close cleanly");
+            }
+            start.elapsed()
+        })
+        .await
+        .expect("stream must not hang for 60s after [DONE]");
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "post-[DONE] grace took too long: {elapsed:?}"
+        );
+        let trace = state.find_trace(&trace_id).expect("trace committed");
+        assert!(trace.saw_done);
+        assert!(trace.error_msg.is_none());
+        assert_eq!(trace.assembled_text, "fast-done");
     }
 
     #[test]
