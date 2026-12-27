@@ -1,17 +1,20 @@
+use std::collections::HashSet;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::{stream, StreamExt};
 use llmtap::config::{
     BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget, ServerConfig,
 };
 use llmtap::{spawn_mock_server, spawn_proxy_server_with_state, MockServerConfig};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -490,12 +493,22 @@ async fn streaming_upstream_http_503_is_inspected_before_sse_streaming() {
         .expect("trace id")
         .to_string();
 
+    assert!(
+        resp.headers().get("x-llmtap-ttft-ms").is_none(),
+        "HTTP 503 error must not emit x-llmtap-ttft-ms header"
+    );
+
     let err_json: Value = resp.json().await.expect("valid error JSON");
     assert_eq!(err_json["error"]["code"], "mock_unavailable");
 
     let trace = state.find_trace(&trace_id).expect("503 trace recorded");
     assert_eq!(trace.status_code, 503);
     assert!(trace.error_msg.is_some());
+    assert!(
+        trace.ttft_ms.is_none(),
+        "HTTP 503 error must not record synthetic ttft_ms, got {:?}",
+        trace.ttft_ms
+    );
 
     proxy.shutdown().await.expect("proxy shutdown");
     mock.shutdown().await.expect("mock shutdown");
@@ -662,4 +675,762 @@ async fn streaming_handles_adversarial_tcp_splits_utf8_boundaries_and_malformed_
     proxy.shutdown().await.expect("proxy shutdown");
     let _ = tx.send(());
     let _ = upstream_handle.await;
+}
+
+#[tokio::test]
+async fn streaming_active_long_stream_survives_per_chunk_timeout_while_stalls_abort() {
+    // Part A: Active stream lasting ~600ms (> timeout_ms=220ms) with ~40ms/token must succeed.
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-long".to_string(),
+        ttft_ms: 40,
+        tok_per_sec: 25,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock server starts");
+
+    let mut cfg = build_streaming_test_config(mock.base_url(), "mock-long");
+    cfg.backends[0].timeout_ms = 220;
+    let (proxy, state) = spawn_proxy_server_with_state(cfg)
+        .await
+        .expect("proxy starts");
+
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Stream longer than timeout_ms without stalling"}]
+        }))
+        .send()
+        .await
+        .expect("request starts");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let trace_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id")
+        .to_string();
+
+    let body = resp
+        .text()
+        .await
+        .expect("active stream exceeding total timeout_ms must complete cleanly");
+    assert!(body.contains("data: [DONE]"));
+
+    let trace = state.find_trace(&trace_id).expect("trace recorded");
+    assert!(trace.saw_done);
+    assert!(trace.error_msg.is_none());
+    assert!(
+        trace.total_ms >= 250.0,
+        "expected total_ms >= 250ms to verify stream outlived timeout_ms=220ms, got {}",
+        trace.total_ms
+    );
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+
+    // Part B: Mid-stream idle stall past timeout_ms aborts cleanly & commits partial trace.
+    let stall_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stall upstream");
+    let stall_addr = stall_listener.local_addr().expect("stall addr");
+
+    let stall_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                let first = stream::iter(vec![Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                    b"data: {\"id\":\"stall-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"before-stall\"}}]}\n\n",
+                ))]);
+                let body = first.chain(stream::pending());
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .body(Body::from_stream(body))
+                    .expect("stall sse response")
+            }),
+        )
+        .route(
+            "/v1/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                StatusCode::OK
+            }),
+        );
+    let (stall_tx, stall_rx) = oneshot::channel::<()>();
+    let stall_handle = tokio::spawn(async move {
+        let _ = axum::serve(stall_listener, stall_app)
+            .with_graceful_shutdown(async move {
+                let _ = stall_rx.await;
+            })
+            .await;
+    });
+
+    let mut stall_cfg = build_streaming_test_config(format!("http://{stall_addr}"), "stall-model");
+    stall_cfg.backends[0].timeout_ms = 160;
+    let (stall_proxy, stall_state) = spawn_proxy_server_with_state(stall_cfg)
+        .await
+        .expect("stall proxy starts");
+    let mut trace_rx = stall_state.subscribe_traces();
+
+    let mut resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", stall_proxy.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Trigger mid-stream idle timeout"}]
+        }))
+        .send()
+        .await
+        .expect("headers arrive immediately");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stall_trace_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id")
+        .to_string();
+
+    let mut got_err = false;
+    let mut partial_bytes = Vec::new();
+    while let Some(next) = resp.chunk().await.transpose() {
+        match next {
+            Ok(chunk) => partial_bytes.extend_from_slice(&chunk),
+            Err(_) => {
+                got_err = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        got_err,
+        "stalled SSE stream must surface an error downstream after idle timeout"
+    );
+    assert!(String::from_utf8_lossy(&partial_bytes).contains("before-stall"));
+
+    let partial_trace = tokio::time::timeout(Duration::from_secs(2), trace_rx.recv())
+        .await
+        .expect("partial trace broadcast")
+        .expect("trace ok");
+    assert_eq!(partial_trace.id, stall_trace_id);
+    assert_eq!(partial_trace.assembled_text, "before-stall");
+    assert!(!partial_trace.saw_done);
+    assert!(
+        partial_trace
+            .error_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("idle timeout")),
+        "expected idle timeout error_msg, got {:?}",
+        partial_trace.error_msg
+    );
+
+    // Part C: Pre-byte header stall past timeout_ms returns HTTP 504 Gateway Timeout.
+    let header_timeout_resp = reqwest::Client::new()
+        .post(format!("{}/v1/completions", stall_proxy.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "stream": true,
+            "prompt": "Trigger pre-byte timeout"
+        }))
+        .send()
+        .await
+        .expect("504 response received");
+    assert_eq!(header_timeout_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+
+    stall_proxy.shutdown().await.expect("stall proxy shutdown");
+    let _ = stall_tx.send(());
+    let _ = stall_handle.await;
+}
+
+#[tokio::test]
+async fn streaming_mid_stream_upstream_tcp_reset_commits_partial_trace_and_errors_downstream() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind raw tcp upstream");
+    let upstream_addr = listener.local_addr().expect("upstream addr");
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept connection");
+        let mut req_buf = [0u8; 4096];
+        let _ = socket.read(&mut req_buf).await;
+
+        let headers = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream; charset=utf-8\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n"
+        );
+        socket
+            .write_all(headers.as_bytes())
+            .await
+            .expect("write headers");
+
+        let chunk1 =
+            "data: {\"id\":\"rst-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n";
+        let frame1 = format!("{:x}\r\n{chunk1}\r\n", chunk1.len());
+        socket
+            .write_all(frame1.as_bytes())
+            .await
+            .expect("write chunk 1");
+        socket.flush().await.expect("flush 1");
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let chunk2 =
+            "data: {\"id\":\"rst-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" partial\"}}]}\n\n";
+        let frame2 = format!("{:x}\r\n{chunk2}\r\n", chunk2.len());
+        socket
+            .write_all(frame2.as_bytes())
+            .await
+            .expect("write chunk 2");
+        socket.flush().await.expect("flush 2");
+
+        // Abruptly close socket WITHOUT writing chunked EOF terminator `0\r\n\r\n`.
+        drop(socket);
+    });
+
+    let (proxy, state) = spawn_proxy_server_with_state(build_streaming_test_config(
+        format!("http://{upstream_addr}"),
+        "rst-model",
+    ))
+    .await
+    .expect("proxy starts");
+    let mut trace_rx = state.subscribe_traces();
+
+    let mut resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Trigger upstream TCP abort"}]
+        }))
+        .send()
+        .await
+        .expect("initial 200 headers");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let trace_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id")
+        .to_string();
+
+    let mut received = Vec::new();
+    let mut saw_stream_err = false;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => received.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(_) => {
+                saw_stream_err = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_stream_err,
+        "client must observe stream error when upstream truncates chunked SSE response"
+    );
+    let received_text = String::from_utf8_lossy(&received);
+    assert!(received_text.contains("Hello"));
+    assert!(received_text.contains(" partial"));
+
+    let partial = tokio::time::timeout(Duration::from_secs(2), trace_rx.recv())
+        .await
+        .expect("partial trace broadcast")
+        .expect("trace ok");
+    assert_eq!(partial.id, trace_id);
+    assert_eq!(partial.assembled_text, "Hello partial");
+    assert!(partial.ttft_ms.is_some());
+    assert!(!partial.saw_done);
+    assert!(
+        partial
+            .error_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("upstream stream error")),
+        "expected upstream stream error_msg, got {:?}",
+        partial.error_msg
+    );
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn streaming_repeated_tool_name_reused_zero_index_and_empty_data_keepalives_e2e() {
+    let full_sse = concat!(
+        "data:\n",
+        "data: {\"id\":\"quirk-1\",\"model\":\"quirk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n",
+        "data: {\"id\":\"quirk-1\",\"model\":\"quirk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\\\"Tunis\\\"}\"}}]}}]}\n",
+        "data: {\"id\":\"quirk-1\",\"model\":\"quirk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{\\\"tz\\\":\\\"UTC\\\"}\"}}]}}]}\n",
+        "data: [DONE]\n\n",
+    );
+    let expected = full_sse.as_bytes().to_vec();
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind quirk upstream");
+    let upstream_addr = listener.local_addr().expect("addr");
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let body = expected.clone();
+            async move {
+                let chunks: Vec<_> = body
+                    .chunks(19)
+                    .map(|c| Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(c)))
+                    .collect();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .body(Body::from_stream(stream::iter(chunks)))
+                    .expect("sse response")
+            }
+        }),
+    );
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let (proxy, state) = spawn_proxy_server_with_state(build_streaming_test_config(
+        format!("http://{upstream_addr}"),
+        "quirk",
+    ))
+    .await
+    .expect("proxy starts");
+
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Call two tools"}]
+        }))
+        .send()
+        .await
+        .expect("request succeeds");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let trace_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id")
+        .to_string();
+    let body = resp.bytes().await.expect("body");
+    assert_eq!(body.as_ref(), full_sse.as_bytes());
+
+    let trace = state.find_trace(&trace_id).expect("trace committed");
+    assert!(trace.saw_done);
+    assert_eq!(trace.malformed_sse_chunks, 0);
+    assert!(trace.has_tool_calls);
+    assert_eq!(trace.tool_calls.len(), 2);
+    assert_eq!(trace.tool_calls[0].id, "call_a");
+    assert_eq!(trace.tool_calls[0].function.name, "get_weather");
+    assert!(trace.tool_calls[0].arguments_valid_json);
+    assert_eq!(
+        trace.tool_calls[0].function.parsed_arguments,
+        Some(json!({"city": "Tunis"}))
+    );
+    assert_eq!(trace.tool_calls[1].id, "call_b");
+    assert_eq!(trace.tool_calls[1].function.name, "get_time");
+    assert!(trace.tool_calls[1].arguments_valid_json);
+    assert_eq!(
+        trace.tool_calls[1].function.parsed_arguments,
+        Some(json!({"tz": "UTC"}))
+    );
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    let _ = tx.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn streaming_concurrent_parallel_streams_preserve_isolation_and_zero_buffering() {
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-parallel".to_string(),
+        ttft_ms: 80,
+        tok_per_sec: 40,
+        fail_every: 0,
+        emit_tool_call: true,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    let (proxy, state) = spawn_proxy_server_with_state(build_streaming_test_config(
+        mock.base_url(),
+        "mock-parallel",
+    ))
+    .await
+    .expect("proxy starts");
+
+    let base_url = proxy.base_url();
+    let client = reqwest::Client::new();
+    let mut handles = Vec::new();
+
+    for i in 0..12usize {
+        let client = client.clone();
+        let url = format!("{base_url}/v1/chat/completions");
+        let is_tool = i % 2 == 0;
+        handles.push(tokio::spawn(async move {
+            let body = if is_tool {
+                json!({
+                    "model": "fast",
+                    "stream": true,
+                    "messages": [{"role": "user", "content": format!("Request {i} weather Tunis")}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "city": {"type": "string"},
+                                    "unit": {"type": "string"}
+                                }
+                            }
+                        }
+                    }]
+                })
+            } else {
+                json!({
+                    "model": "fast",
+                    "stream": true,
+                    "stream_options": { "include_usage": true },
+                    "messages": [{"role": "user", "content": format!("Parallel stream #{i}")}]
+                })
+            };
+
+            let start = Instant::now();
+            let mut resp = client.post(url).json(&body).send().await.expect("send");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let trace_id = resp
+                .headers()
+                .get("x-llmtap-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .expect("trace id")
+                .to_string();
+
+            let mut first: Option<Duration> = None;
+            let mut raw = Vec::new();
+            while let Some(chunk) = resp.chunk().await.expect("chunk") {
+                if !chunk.is_empty() {
+                    if first.is_none() {
+                        first = Some(start.elapsed());
+                    }
+                    raw.extend_from_slice(&chunk);
+                }
+            }
+            let total = start.elapsed();
+            let first = first.expect("first byte");
+            (trace_id, is_tool, first, total, raw)
+        }));
+    }
+
+    let mut seen_ids = HashSet::new();
+    for handle in handles {
+        let (trace_id, is_tool, first, total, raw) = handle.await.expect("join");
+        assert!(
+            seen_ids.insert(trace_id.clone()),
+            "duplicate trace_id under concurrency: {trace_id}"
+        );
+        let tail = total.saturating_sub(first);
+        assert!(
+            tail >= Duration::from_millis(60),
+            "parallel stream {trace_id} did not stream incrementally (first={first:?}, total={total:?})"
+        );
+
+        let trace = state
+            .find_trace(&trace_id)
+            .expect("parallel trace recorded");
+        assert!(trace.saw_done);
+        assert!(trace.error_msg.is_none());
+        assert!(!trace.raw_sse_truncated);
+        assert!(trace.ttft_ms.expect("ttft") >= 70.0);
+
+        let tee_bytes: Vec<u8> = trace
+            .raw_sse_chunks
+            .iter()
+            .flat_map(|c| c.iter().copied())
+            .collect();
+        assert_eq!(tee_bytes, raw);
+
+        if is_tool {
+            assert!(trace.has_tool_calls);
+            assert_eq!(trace.tool_calls[0].function.name, "get_weather");
+            assert!(trace.tool_calls[0].arguments_valid_json);
+        } else {
+            assert!(!trace.has_tool_calls);
+            assert!(!trace.usage_estimated);
+            assert!(trace.assembled_text.contains("Mock response from llmtap"));
+        }
+    }
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+}
+
+#[tokio::test]
+async fn streaming_validates_non_object_body_and_forwards_authorization_header() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind auth upstream");
+    let upstream_addr = listener.local_addr().expect("addr");
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|headers: HeaderMap| async move {
+            let auth_ok = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                == Some("Bearer local-test-secret");
+            if !auth_ok {
+                return Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"error":{"message":"missing auth"}}"#))
+                    .expect("401 response");
+            }
+            let sse = concat!(
+                "data: {\"id\":\"auth-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"authorized\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .body(Body::from(sse))
+                .expect("200 sse response")
+        }),
+    );
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let (proxy, state) = spawn_proxy_server_with_state(build_streaming_test_config(
+        format!("http://{upstream_addr}"),
+        "auth-model",
+    ))
+    .await
+    .expect("proxy starts");
+    let client = reqwest::Client::new();
+
+    // Non-object JSON body must be rejected with HTTP 400 Bad Request.
+    let bad_resp = client
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body("[]")
+        .send()
+        .await
+        .expect("400 response");
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Authorization header must be forwarded upstream on streaming requests.
+    let ok_resp = client
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .header(header::AUTHORIZATION, "Bearer local-test-secret")
+        .json(&json!({
+            "model": "fast",
+            "stream": true,
+            "messages": [{"role": "user", "content": "auth check"}]
+        }))
+        .send()
+        .await
+        .expect("200 auth response");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let trace_id = ok_resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id")
+        .to_string();
+    let body = ok_resp.text().await.expect("sse text");
+    assert!(body.contains("authorized"));
+
+    let trace = state.find_trace(&trace_id).expect("trace committed");
+    assert_eq!(trace.assembled_text, "authorized");
+    assert!(trace.saw_done);
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    let _ = tx.send(());
+    let _ = handle.await;
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn pick_ephemeral_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
+}
+
+#[tokio::test]
+async fn cli_serve_and_mock_server_binary_stream_sse_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_llmtap");
+    let mock_port = pick_ephemeral_port();
+    let proxy_port = pick_ephemeral_port();
+
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let cfg_path = temp_dir.path().join("llmtap.toml");
+    let config_toml = format!(
+        r#"[server]
+bind = "127.0.0.1:{proxy_port}"
+
+[cache]
+mode = "deterministic"
+
+[[backends]]
+name = "mock"
+base_url = "http://127.0.0.1:{mock_port}"
+health_path = "/health"
+timeout_ms = 15000
+
+[[routes]]
+alias = "fast"
+primary = {{ backend = "mock", model = "mock-cli" }}
+"#
+    );
+    std::fs::write(&cfg_path, config_toml).expect("write config");
+
+    let _mock_child = ChildGuard(
+        Command::new(bin)
+            .args([
+                "mock-server",
+                "--bind",
+                &format!("127.0.0.1:{mock_port}"),
+                "--model",
+                "mock-cli",
+                "--ttft-ms",
+                "80",
+                "--tok-per-sec",
+                "40",
+                "--emit-tool-call",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn llmtap mock-server"),
+    );
+
+    let _proxy_child = ChildGuard(
+        Command::new(bin)
+            .args([
+                "serve",
+                "--headless",
+                "--config",
+                cfg_path.to_str().expect("utf8 cfg path"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn llmtap serve"),
+    );
+
+    let client = reqwest::Client::new();
+    let health_url = format!("http://127.0.0.1:{proxy_port}/healthz");
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(resp) = client.get(&health_url).send().await {
+            if resp.status() == StatusCode::OK {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if v["backends"][0]["healthy"] == Value::Bool(true) {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "timed out waiting for llmtap CLI mock-server and serve to become healthy"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let start = Instant::now();
+    let mut resp = client
+        .post(format!("http://127.0.0.1:{proxy_port}/v1/chat/completions"))
+        .json(&json!({
+            "model": "fast",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Check weather in Tunis"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "unit": {"type": "string"}
+                        }
+                    }
+                }
+            }]
+        }))
+        .send()
+        .await
+        .expect("CLI streaming request succeeds");
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-llmtap-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock-cli")
+    );
+
+    let mut first_byte: Option<Duration> = None;
+    let mut chunk_count = 0usize;
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.expect("read CLI chunk") {
+        if !chunk.is_empty() {
+            if first_byte.is_none() {
+                first_byte = Some(start.elapsed());
+            }
+            chunk_count += 1;
+            body.extend_from_slice(&chunk);
+        }
+    }
+    let total = start.elapsed();
+    let first = first_byte.expect("at least one chunk");
+    assert!(
+        chunk_count >= 3,
+        "expected >= 3 streamed chunks via CLI binary, got {chunk_count}"
+    );
+    assert!(
+        total.saturating_sub(first) >= Duration::from_millis(75),
+        "CLI binary buffered SSE stream (first={first:?}, total={total:?})"
+    );
+    let body_text = String::from_utf8(body).expect("utf8 SSE");
+    assert!(body_text.contains("get_weather"));
+    assert!(body_text.contains("Tunis"));
+    assert!(body_text.contains("data: [DONE]"));
 }
