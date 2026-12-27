@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +26,10 @@ use crate::mock_server::RunningServer;
 use crate::sse::{
     estimate_tokens_from_bytes, extract_non_streaming_tool_calls, select_primary_choice,
     AssembledToolCall, SseCollector,
+};
+use crate::storage::{
+    compute_cache_key, evaluate_cache_policy, CacheDecision, CachedResponseMeta, Storage,
+    StoredTrace,
 };
 
 pub const HEADER_TRACE_ID: &str = "x-llmtap-trace-id";
@@ -84,13 +88,18 @@ pub struct ProxyState {
     pub config: Config,
     pub client: reqwest::Client,
     pub started_at: Instant,
+    storage: Storage,
+    cache_mode: AtomicU8,
+    runtime_cache_hits: AtomicU64,
+    runtime_cache_misses: AtomicU64,
     trace_counter: AtomicU64,
     recent_traces: RwLock<VecDeque<CompletedTrace>>,
     trace_tx: broadcast::Sender<CompletedTrace>,
 }
 
 impl ProxyState {
-    pub fn new(config: Config) -> Self {
+    pub fn new_with_storage(config: Config, storage: Storage) -> Self {
+        let initial_mode = config.cache.mode.to_u8();
         let client = reqwest::Client::builder()
             .tcp_nodelay(true)
             .build()
@@ -100,10 +109,55 @@ impl ProxyState {
             config,
             client,
             started_at: Instant::now(),
+            storage,
+            cache_mode: AtomicU8::new(initial_mode),
+            runtime_cache_hits: AtomicU64::new(0),
+            runtime_cache_misses: AtomicU64::new(0),
             trace_counter: AtomicU64::new(0),
             recent_traces: RwLock::new(VecDeque::with_capacity(MAX_RECENT_TRACES)),
             trace_tx,
         }
+    }
+
+    pub fn new(config: Config) -> Result<Self> {
+        let storage = Storage::open_sync(&config.cache.db_path)?;
+        Ok(Self::new_with_storage(config, storage))
+    }
+
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    pub fn cache_mode(&self) -> CacheMode {
+        CacheMode::from_u8(self.cache_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn set_cache_mode(&self, mode: CacheMode) {
+        self.cache_mode.store(mode.to_u8(), Ordering::Relaxed);
+    }
+
+    pub fn cycle_cache_mode(&self) -> CacheMode {
+        let mut current = self.cache_mode.load(Ordering::Relaxed);
+        loop {
+            let next = CacheMode::from_u8(current).next();
+            match self.cache_mode.compare_exchange_weak(
+                current,
+                next.to_u8(),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub fn runtime_cache_hits(&self) -> u64 {
+        self.runtime_cache_hits.load(Ordering::Relaxed)
+    }
+
+    pub fn runtime_cache_misses(&self) -> u64 {
+        self.runtime_cache_misses.load(Ordering::Relaxed)
     }
 
     pub fn next_trace_id(&self) -> String {
@@ -236,9 +290,10 @@ pub async fn spawn_proxy_server_with_state(
     config: Config,
 ) -> Result<(RunningServer, Arc<ProxyState>)> {
     let addr = config.validate()?;
+    let storage = Storage::open(&config.cache.db_path).await?;
     let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
-    let state = Arc::new(ProxyState::new(config));
+    let state = Arc::new(ProxyState::new_with_storage(config, storage));
     let router = build_proxy_router(Arc::clone(&state));
 
     let (tx, rx) = oneshot::channel::<()>();
@@ -273,6 +328,13 @@ pub async fn run_proxy_server(config: Config, headless: bool) -> Result<()> {
     server.shutdown().await
 }
 
+struct CacheWriteSpec {
+    cache_key: String,
+    max_entries: usize,
+    ttl_secs: u64,
+    content_type: String,
+}
+
 struct StreamTraceMeta {
     state: Arc<ProxyState>,
     trace_id: String,
@@ -281,6 +343,7 @@ struct StreamTraceMeta {
     endpoint: String,
     status_code: u16,
     request_json: String,
+    cache_write: Option<CacheWriteSpec>,
 }
 
 /// Zero-buffering SSE stream tee that yields every upstream `Bytes` chunk immediately downstream
@@ -297,6 +360,8 @@ struct SseTeeStream {
     max_raw_capture_bytes: usize,
     raw_chunks_truncated: bool,
     meta: Option<StreamTraceMeta>,
+    finalizing: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    pending_terminal: Option<Option<std::result::Result<Bytes, std::io::Error>>>,
     finished: bool,
 }
 
@@ -322,29 +387,29 @@ impl SseTeeStream {
             max_raw_capture_bytes,
             raw_chunks_truncated: false,
             meta: Some(meta),
+            finalizing: None,
+            pending_terminal: None,
             finished: false,
         }
     }
 
-    fn finalize(&mut self, error_msg: Option<String>) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-
+    fn take_completed_trace(
+        &mut self,
+        error_msg: Option<String>,
+    ) -> Option<(CompletedTrace, StreamTraceMeta)> {
         let (Some(collector), Some(meta)) = (self.collector.take(), self.meta.take()) else {
-            return;
+            return None;
         };
         let raw_chunks = std::mem::take(&mut self.raw_chunks);
         let raw_sse_truncated = self.raw_chunks_truncated;
         let summary = collector.finish();
 
         let trace = CompletedTrace {
-            id: meta.trace_id,
+            id: meta.trace_id.clone(),
             ts: Utc::now().to_rfc3339(),
-            backend: meta.backend,
-            model: meta.model,
-            endpoint: meta.endpoint,
+            backend: meta.backend.clone(),
+            model: meta.model.clone(),
+            endpoint: meta.endpoint.clone(),
             stream: true,
             cache_hit: false,
             status_code: meta.status_code,
@@ -357,7 +422,7 @@ impl SseTeeStream {
             usage_estimated: summary.usage_estimated,
             tok_per_sec: summary.tok_per_sec,
             has_tool_calls: summary.has_tool_calls,
-            request_json: meta.request_json,
+            request_json: meta.request_json.clone(),
             response_json: None,
             assembled_text: summary.assembled_text,
             tool_calls: summary.tool_calls,
@@ -369,7 +434,72 @@ impl SseTeeStream {
             saw_done: summary.saw_done,
         };
 
-        meta.state.record_trace(trace);
+        Some((trace, meta))
+    }
+
+    fn begin_finalize(
+        &mut self,
+        error_msg: Option<String>,
+        terminal: Option<std::result::Result<Bytes, std::io::Error>>,
+    ) {
+        if self.finished || self.finalizing.is_some() {
+            return;
+        }
+        let Some((trace, meta)) = self.take_completed_trace(error_msg) else {
+            self.finished = true;
+            self.pending_terminal = Some(terminal);
+            return;
+        };
+
+        self.pending_terminal = Some(terminal);
+        self.finalizing = Some(Box::pin(async move {
+            let state = Arc::clone(&meta.state);
+            if let Some(cache_spec) = meta.cache_write {
+                if trace.status_code == 200
+                    && trace.error_msg.is_none()
+                    && !trace.raw_sse_truncated
+                    && !trace.raw_sse_chunks.is_empty()
+                {
+                    let total_len: usize = trace.raw_sse_chunks.iter().map(Bytes::len).sum();
+                    let mut blob = Vec::with_capacity(total_len);
+                    for chunk in &trace.raw_sse_chunks {
+                        blob.extend_from_slice(chunk);
+                    }
+                    let cached_meta = CachedResponseMeta {
+                        content_type: cache_spec.content_type,
+                        prompt_tokens: trace.prompt_tokens,
+                        completion_tokens: trace.completion_tokens,
+                        usage_estimated: trace.usage_estimated,
+                        assembled_text: trace.assembled_text.clone(),
+                        tool_calls_json: trace.tool_calls_json.clone(),
+                        has_tool_calls: trace.has_tool_calls,
+                    };
+                    if let Ok(headers_json) = serde_json::to_string(&cached_meta) {
+                        if let Err(err) = state
+                            .storage
+                            .cache_put(
+                                cache_spec.cache_key,
+                                trace.model.clone(),
+                                true,
+                                headers_json,
+                                blob,
+                                cache_spec.max_entries,
+                                cache_spec.ttl_secs,
+                            )
+                            .await
+                        {
+                            tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist streaming cache entry");
+                        }
+                    }
+                }
+            }
+
+            let stored = StoredTrace::from(&trace);
+            if let Err(err) = state.storage.insert_trace(stored).await {
+                tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist streaming trace");
+            }
+            state.record_trace(trace);
+        }));
     }
 }
 
@@ -382,24 +512,46 @@ impl Stream for SseTeeStream {
             return Poll::Ready(None);
         }
 
+        if let Some(fut) = this.finalizing.as_mut() {
+            return match fut.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(()) => {
+                    this.finalizing = None;
+                    this.finished = true;
+                    Poll::Ready(this.pending_terminal.take().flatten())
+                }
+            };
+        }
+
         match this.upstream.as_mut().poll_next(cx) {
             Poll::Pending => match this.idle_sleep.as_mut().poll(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(()) => {
                     let saw_done = this.collector.as_ref().is_some_and(SseCollector::is_done);
                     if saw_done {
-                        this.finalize(None);
-                        Poll::Ready(None)
+                        this.begin_finalize(None, None);
                     } else {
                         let msg = format!(
                             "upstream stream idle timeout after {}ms",
                             this.idle_timeout.as_millis()
                         );
-                        this.finalize(Some(msg.clone()));
-                        Poll::Ready(Some(Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            msg,
-                        ))))
+                        this.begin_finalize(
+                            Some(msg.clone()),
+                            Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg))),
+                        );
+                    }
+                    if let Some(fut) = this.finalizing.as_mut() {
+                        match fut.as_mut().poll(cx) {
+                            Poll::Pending => Poll::Pending,
+                            Poll::Ready(()) => {
+                                this.finalizing = None;
+                                this.finished = true;
+                                Poll::Ready(this.pending_terminal.take().flatten())
+                            }
+                        }
+                    } else {
+                        this.finished = true;
+                        Poll::Ready(this.pending_terminal.take().flatten())
                     }
                 }
             },
@@ -438,12 +590,36 @@ impl Stream for SseTeeStream {
             }
             Poll::Ready(Some(Err(err))) => {
                 let msg = format!("upstream stream error: {err}");
-                this.finalize(Some(msg.clone()));
-                Poll::Ready(Some(Err(std::io::Error::other(msg))))
+                this.begin_finalize(Some(msg.clone()), Some(Err(std::io::Error::other(msg))));
+                if let Some(fut) = this.finalizing.as_mut() {
+                    match fut.as_mut().poll(cx) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(()) => {
+                            this.finalizing = None;
+                            this.finished = true;
+                            Poll::Ready(this.pending_terminal.take().flatten())
+                        }
+                    }
+                } else {
+                    this.finished = true;
+                    Poll::Ready(this.pending_terminal.take().flatten())
+                }
             }
             Poll::Ready(None) => {
-                this.finalize(None);
-                Poll::Ready(None)
+                this.begin_finalize(None, None);
+                if let Some(fut) = this.finalizing.as_mut() {
+                    match fut.as_mut().poll(cx) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(()) => {
+                            this.finalizing = None;
+                            this.finished = true;
+                            Poll::Ready(this.pending_terminal.take().flatten())
+                        }
+                    }
+                } else {
+                    this.finished = true;
+                    Poll::Ready(this.pending_terminal.take().flatten())
+                }
             }
         }
     }
@@ -451,14 +627,24 @@ impl Stream for SseTeeStream {
 
 impl Drop for SseTeeStream {
     fn drop(&mut self) {
-        if !self.finished {
+        if !self.finished && self.finalizing.is_none() {
             let saw_done = self.collector.as_ref().is_some_and(SseCollector::is_done);
             let err = if saw_done {
                 None
             } else {
                 Some("client disconnected before stream completed".to_string())
             };
-            self.finalize(err);
+            if let Some((trace, meta)) = self.take_completed_trace(err) {
+                self.finished = true;
+                let stored = StoredTrace::from(&trace);
+                meta.state.record_trace(trace);
+                let storage = meta.state.storage.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = storage.insert_trace(stored).await;
+                    });
+                }
+            }
         }
     }
 }
@@ -525,13 +711,135 @@ async fn forward_endpoint(
     let request_json = serde_json::to_string(&payload).unwrap_or_default();
 
     let trace_id = state.next_trace_id();
-    let cache_header = if state.config.cache.mode == CacheMode::Off {
-        "BYPASS"
+    let req_start = Instant::now();
+
+    let cache_mode = state.cache_mode();
+    let cache_decision = evaluate_cache_policy(cache_mode, &payload, &req_headers);
+    let cache_key = if cache_decision == CacheDecision::UseCache {
+        Some(compute_cache_key(
+            &backend_name,
+            &resolved_model,
+            wants_stream,
+            &payload,
+        ))
     } else {
-        "MISS"
+        None
     };
 
-    let req_start = Instant::now();
+    if let Some(ref key) = cache_key {
+        match state
+            .storage
+            .cache_get(key, state.config.cache.ttl_secs)
+            .await
+        {
+            Ok(Some(entry)) => {
+                state.runtime_cache_hits.fetch_add(1, Ordering::Relaxed);
+                let elapsed = req_start.elapsed();
+                let total_ms = elapsed.as_secs_f64() * 1000.0;
+                let ttft_header_ms = elapsed.as_millis();
+                let meta: CachedResponseMeta = serde_json::from_str(&entry.response_headers_json)
+                    .unwrap_or_else(|_| CachedResponseMeta {
+                        content_type: if entry.is_stream {
+                            "text/event-stream; charset=utf-8".to_string()
+                        } else {
+                            "application/json".to_string()
+                        },
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        usage_estimated: true,
+                        assembled_text: String::new(),
+                        tool_calls_json: None,
+                        has_tool_calls: false,
+                    });
+
+                let response_json = if entry.is_stream {
+                    None
+                } else {
+                    String::from_utf8(entry.payload_blob.clone()).ok()
+                };
+                let tool_calls: Vec<AssembledToolCall> = meta
+                    .tool_calls_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+
+                let trace = CompletedTrace {
+                    id: trace_id.clone(),
+                    ts: Utc::now().to_rfc3339(),
+                    backend: backend_name.clone(),
+                    model: resolved_model.clone(),
+                    endpoint: path.to_string(),
+                    stream: entry.is_stream,
+                    cache_hit: true,
+                    status_code: StatusCode::OK.as_u16(),
+                    ttft_ms: Some(total_ms),
+                    total_ms,
+                    itl_p50_ms: None,
+                    itl_p95_ms: None,
+                    prompt_tokens: meta.prompt_tokens,
+                    completion_tokens: meta.completion_tokens,
+                    usage_estimated: meta.usage_estimated,
+                    tok_per_sec: None,
+                    has_tool_calls: meta.has_tool_calls,
+                    request_json,
+                    response_json,
+                    assembled_text: meta.assembled_text,
+                    tool_calls,
+                    tool_calls_json: meta.tool_calls_json,
+                    error_msg: None,
+                    raw_sse_chunks: Vec::new(),
+                    raw_sse_truncated: false,
+                    malformed_sse_chunks: 0,
+                    saw_done: entry.is_stream,
+                };
+
+                if let Err(err) = state.storage.insert_trace(StoredTrace::from(&trace)).await {
+                    tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist cache-hit trace");
+                }
+                state.record_trace(trace);
+
+                let mut response = Response::new(Body::from(entry.payload_blob));
+                *response.status_mut() = StatusCode::OK;
+                let headers = response.headers_mut();
+                if let Ok(ct) = HeaderValue::from_str(&meta.content_type) {
+                    headers.insert(header::CONTENT_TYPE, ct);
+                } else {
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static(if entry.is_stream {
+                            "text/event-stream; charset=utf-8"
+                        } else {
+                            "application/json"
+                        }),
+                    );
+                }
+                if entry.is_stream {
+                    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                    insert_header_safe(headers, "x-accel-buffering", "no");
+                }
+                insert_header_safe(headers, HEADER_TRACE_ID, &trace_id);
+                insert_header_safe(headers, HEADER_BACKEND, &backend_name);
+                insert_header_safe(headers, HEADER_MODEL, &resolved_model);
+                insert_header_safe(headers, HEADER_CACHE, "HIT");
+                if !entry.is_stream {
+                    insert_header_safe(headers, HEADER_TTFT_MS, &ttft_header_ms.to_string());
+                }
+                return Ok(response);
+            }
+            Ok(None) => {
+                state.runtime_cache_misses.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                tracing::warn!(cache_key = %key, error = %err, "cache lookup failed; falling through to upstream");
+            }
+        }
+    }
+
+    let cache_header = match cache_decision {
+        CacheDecision::UseCache => "MISS",
+        CacheDecision::Bypass { header } => header,
+    };
+
     let mut upstream_req = state.client.post(&url).json(&payload);
     if let Some(auth) = req_headers.get(header::AUTHORIZATION) {
         upstream_req = upstream_req.header(header::AUTHORIZATION, auth);
@@ -567,6 +875,17 @@ async fn forward_endpoint(
             || (wants_stream && !is_json_content_type(content_type.as_ref())));
 
     if stream_sse {
+        let resolved_ct = content_type
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("text/event-stream; charset=utf-8")
+            .to_string();
+        let cache_write = cache_key.map(|key| CacheWriteSpec {
+            cache_key: key,
+            max_entries: state.config.cache.max_entries,
+            ttl_secs: state.config.cache.ttl_secs,
+            content_type: resolved_ct,
+        });
         let collector = SseCollector::new(req_start, prompt_bytes);
         let meta = StreamTraceMeta {
             state: Arc::clone(&state),
@@ -576,6 +895,7 @@ async fn forward_endpoint(
             endpoint: path.to_string(),
             status_code: status.as_u16(),
             request_json,
+            cache_write,
         };
         let tee_stream = SseTeeStream::new(
             upstream_resp.bytes_stream(),
@@ -644,6 +964,46 @@ async fn forward_endpoint(
         request_json,
         resp_bytes: &resp_bytes,
     });
+
+    if let Some(key) = cache_key {
+        if status == StatusCode::OK {
+            let resolved_ct = content_type
+                .as_ref()
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+            let cached_meta = CachedResponseMeta {
+                content_type: resolved_ct,
+                prompt_tokens: trace.prompt_tokens,
+                completion_tokens: trace.completion_tokens,
+                usage_estimated: trace.usage_estimated,
+                assembled_text: trace.assembled_text.clone(),
+                tool_calls_json: trace.tool_calls_json.clone(),
+                has_tool_calls: trace.has_tool_calls,
+            };
+            if let Ok(headers_json) = serde_json::to_string(&cached_meta) {
+                if let Err(err) = state
+                    .storage
+                    .cache_put(
+                        key,
+                        resolved_model.clone(),
+                        false,
+                        headers_json,
+                        resp_bytes.to_vec(),
+                        state.config.cache.max_entries,
+                        state.config.cache.ttl_secs,
+                    )
+                    .await
+                {
+                    tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist non-streaming cache entry");
+                }
+            }
+        }
+    }
+
+    if let Err(err) = state.storage.insert_trace(StoredTrace::from(&trace)).await {
+        tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist non-streaming trace");
+    }
     state.record_trace(trace);
 
     let mut response = Response::new(Body::from(resp_bytes));
@@ -994,13 +1354,21 @@ fn unix_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use futures_util::{stream, StreamExt};
 
     use super::*;
 
+    fn test_state() -> Arc<ProxyState> {
+        let mut cfg = Config::default();
+        cfg.cache.db_path = PathBuf::from(":memory:");
+        Arc::new(ProxyState::new(cfg).expect("in-memory proxy state"))
+    }
+
     #[tokio::test]
     async fn sse_tee_stream_caps_raw_capture_without_dropping_downstream_bytes() {
-        let state = Arc::new(ProxyState::new(Config::default()));
+        let state = test_state();
         let trace_id = state.next_trace_id();
         let req_start = Instant::now();
 
@@ -1020,6 +1388,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             status_code: 200,
             request_json: "{}".to_string(),
+            cache_write: None,
         };
 
         // Cap below total payload size so capture truncates while downstream forwarding stays verbatim.
@@ -1048,7 +1417,7 @@ mod tests {
 
     #[tokio::test]
     async fn sse_tee_stream_closes_cleanly_on_post_done_upstream_hang() {
-        let state = Arc::new(ProxyState::new(Config::default()));
+        let state = test_state();
         let trace_id = state.next_trace_id();
         let req_start = Instant::now();
 
@@ -1069,6 +1438,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             status_code: 200,
             request_json: "{}".to_string(),
+            cache_write: None,
         };
 
         let mut tee = SseTeeStream::new(
@@ -1094,7 +1464,7 @@ mod tests {
 
     #[tokio::test]
     async fn sse_tee_stream_caps_post_done_hang_grace_even_with_long_idle_timeout() {
-        let state = Arc::new(ProxyState::new(Config::default()));
+        let state = test_state();
         let trace_id = state.next_trace_id();
         let req_start = Instant::now();
 
@@ -1114,6 +1484,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             status_code: 200,
             request_json: "{}".to_string(),
+            cache_write: None,
         };
 
         // Even with a 60s backend idle timeout, a post-[DONE] upstream hang must finish promptly.

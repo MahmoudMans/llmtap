@@ -14,6 +14,7 @@ fn build_test_config(mock_base_url: String, cache_mode: CacheMode) -> Config {
         },
         cache: CacheConfig {
             mode: cache_mode,
+            db_path: std::path::PathBuf::from(":memory:"),
             ..CacheConfig::default()
         },
         backends: vec![BackendConfig {

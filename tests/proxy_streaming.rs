@@ -26,6 +26,7 @@ fn build_streaming_test_config(mock_base_url: String, model: &str) -> Config {
         },
         cache: CacheConfig {
             mode: CacheMode::Deterministic,
+            db_path: std::path::PathBuf::from(":memory:"),
             ..CacheConfig::default()
         },
         backends: vec![BackendConfig {
@@ -1517,12 +1518,14 @@ async fn cli_serve_and_mock_server_binary_stream_sse_end_to_end() {
 
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let cfg_path = temp_dir.path().join("llmtap.toml");
+    let db_path = temp_dir.path().join("llmtap.db");
     let config_toml = format!(
         r#"[server]
 bind = "127.0.0.1:{proxy_port}"
 
 [cache]
 mode = "deterministic"
+db_path = "{}"
 
 [[backends]]
 name = "mock"
@@ -1533,7 +1536,8 @@ timeout_ms = 15000
 [[routes]]
 alias = "fast"
 primary = {{ backend = "mock", model = "mock-cli" }}
-"#
+"#,
+        db_path.display()
     );
     std::fs::write(&cfg_path, config_toml).expect("write config");
 

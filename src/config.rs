@@ -33,6 +33,30 @@ impl CacheMode {
             Self::Off => "off",
         }
     }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Deterministic => 0,
+            Self::All => 1,
+            Self::Off => 2,
+        }
+    }
+
+    pub fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::All,
+            2 => Self::Off,
+            _ => Self::Deterministic,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Deterministic => Self::All,
+            Self::All => Self::Off,
+            Self::Off => Self::Deterministic,
+        }
+    }
 }
 
 impl fmt::Display for CacheMode {
