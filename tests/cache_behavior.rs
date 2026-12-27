@@ -1,0 +1,722 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use assert_cmd::Command;
+use llmtap::config::{
+    BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget, ServerConfig,
+};
+use llmtap::{spawn_mock_server, spawn_proxy_server_with_state, MockServerConfig, TraceQuery};
+use predicates::prelude::*;
+use serde_json::{json, Value};
+
+fn build_cache_test_config(
+    mock_base_url: String,
+    db_path: PathBuf,
+    mode: CacheMode,
+    max_entries: usize,
+    ttl_secs: u64,
+) -> Config {
+    Config {
+        server: ServerConfig {
+            bind: "127.0.0.1:0".to_string(),
+            allow_lan: false,
+        },
+        cache: CacheConfig {
+            mode,
+            db_path,
+            max_entries,
+            ttl_secs,
+        },
+        backends: vec![BackendConfig {
+            name: "mock".to_string(),
+            base_url: mock_base_url,
+            health_path: "/health".to_string(),
+            timeout_ms: 15_000,
+        }],
+        routes: vec![RouteConfig {
+            alias: "fast".to_string(),
+            primary: Some(RouteTarget {
+                backend: "mock".to_string(),
+                model: "mock-cache".to_string(),
+            }),
+            fallback: Vec::new(),
+            max_prompt_chars: None,
+            short_target: None,
+            long_target: None,
+        }],
+    }
+}
+
+#[tokio::test]
+async fn deterministic_json_canonicalization_miss_then_fast_hit_and_trace_persistence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("llmtap.db");
+
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-cache".to_string(),
+        ttft_ms: 80,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    let (proxy, state) = spawn_proxy_server_with_state(build_cache_test_config(
+        mock.base_url(),
+        db_path,
+        CacheMode::Deterministic,
+        100,
+        3600,
+    ))
+    .await
+    .expect("proxy starts");
+
+    assert_eq!(
+        state
+            .storage()
+            .journal_mode()
+            .await
+            .expect("journal_mode")
+            .to_lowercase(),
+        "wal"
+    );
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", proxy.base_url());
+
+    // First request: key order A with temperature: 0.0 -> MISS
+    let raw_a = r#"{"model":"fast","temperature":0.0,"messages":[{"role":"user","content":"Canonical key test"}]}"#;
+    let t1_start = Instant::now();
+    let resp1 = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .body(raw_a)
+        .send()
+        .await
+        .expect("req 1");
+    let status1 = resp1.status();
+    let cache1 = resp1
+        .headers()
+        .get("x-llmtap-cache")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body1 = resp1.bytes().await.expect("body 1");
+    let elapsed1 = t1_start.elapsed();
+    assert_eq!(status1, 200);
+    assert_eq!(cache1.as_deref(), Some("MISS"));
+    assert!(
+        elapsed1 >= Duration::from_millis(70),
+        "expected MISS to hit upstream (>=70ms), got {elapsed1:?}"
+    );
+
+    // Second request: reordered keys + integral 0 -> HIT (< 10ms, byte-identical body)
+    let raw_b = r#"{"messages":[{"content":"Canonical key test","role":"user"}],"temperature":0,"model":"fast"}"#;
+    let t2_start = Instant::now();
+    let resp2 = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .body(raw_b)
+        .send()
+        .await
+        .expect("req 2");
+    let status2 = resp2.status();
+    let cache2 = resp2
+        .headers()
+        .get("x-llmtap-cache")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body2 = resp2.bytes().await.expect("body 2");
+    let elapsed2 = t2_start.elapsed();
+    assert_eq!(status2, 200);
+    assert_eq!(cache2.as_deref(), Some("HIT"));
+    assert!(
+        elapsed2 < Duration::from_millis(10),
+        "expected HIT in < 10ms, got {elapsed2:?}"
+    );
+    assert_eq!(body1, body2);
+
+    // Verify traces persisted to SQLite (1 MISS, 1 HIT) and live /healthz metrics match.
+    let traces = state
+        .storage()
+        .list_traces(TraceQuery {
+            limit: 10,
+            model: None,
+            tools_only: false,
+        })
+        .await
+        .expect("list traces");
+    assert_eq!(traces.len(), 2);
+    assert_eq!(traces.iter().filter(|t| t.cache_hit).count(), 1);
+    assert_eq!(traces.iter().filter(|t| !t.cache_hit).count(), 1);
+
+    let health: Value = client
+        .get(format!("{}/healthz", proxy.base_url()))
+        .send()
+        .await
+        .expect("healthz")
+        .json()
+        .await
+        .expect("health json");
+    assert_eq!(health["cache"]["mode"], "deterministic");
+    assert_eq!(health["cache"]["entries"], 1);
+    assert_eq!(health["cache"]["hits"], 1);
+    assert_eq!(health["cache"]["misses"], 1);
+    assert_eq!(health["cache"]["total_cached_hits"], 1);
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+}
+
+#[tokio::test]
+async fn deterministic_streaming_sse_hit_replays_identical_bytes_under_10ms() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("stream_cache.db");
+
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-cache".to_string(),
+        ttft_ms: 80,
+        tok_per_sec: 40,
+        fail_every: 0,
+        emit_tool_call: true,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    let (proxy, state) = spawn_proxy_server_with_state(build_cache_test_config(
+        mock.base_url(),
+        db_path,
+        CacheMode::Deterministic,
+        100,
+        3600,
+    ))
+    .await
+    .expect("proxy starts");
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", proxy.base_url());
+
+    let stream_a = r#"{"model":"fast","stream":true,"temperature":0.0,"messages":[{"role":"user","content":"Call get_weather for Tunis."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"unit":{"type":"string"}}}}}]}"#;
+    let t1 = Instant::now();
+    let r1 = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .body(stream_a)
+        .send()
+        .await
+        .expect("stream 1");
+    assert_eq!(r1.status(), 200);
+    assert_eq!(
+        r1.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let body1 = r1.bytes().await.expect("stream 1 bytes");
+    assert!(t1.elapsed() >= Duration::from_millis(120));
+
+    // Reordered keys with temperature: 0 -> fast byte-identical SSE replay
+    let stream_b = r#"{"tools":[{"function":{"parameters":{"properties":{"unit":{"type":"string"},"city":{"type":"string"}},"type":"object"},"name":"get_weather"},"type":"function"}],"messages":[{"content":"Call get_weather for Tunis.","role":"user"}],"temperature":0,"stream":true,"model":"fast"}"#;
+    let t2 = Instant::now();
+    let r2 = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .body(stream_b)
+        .send()
+        .await
+        .expect("stream 2");
+    assert_eq!(r2.status(), 200);
+    assert_eq!(
+        r2.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    assert!(r2
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/event-stream")));
+    let body2 = r2.bytes().await.expect("stream 2 bytes");
+    let elapsed2 = t2.elapsed();
+    assert!(
+        elapsed2 < Duration::from_millis(10),
+        "expected streaming HIT in < 10ms, got {elapsed2:?}"
+    );
+    assert_eq!(body1, body2);
+
+    // Same request with stream: false must NOT collide with streaming cache entry.
+    let non_stream = client
+        .post(&url)
+        .json(&json!({
+            "model": "fast",
+            "stream": false,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "Call get_weather for Tunis."}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "unit": {"type": "string"}}}}}]
+        }))
+        .send()
+        .await
+        .expect("non-stream");
+    assert_eq!(
+        non_stream
+            .headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+
+    // Explicit `seed` without temperature also caches in deterministic mode.
+    let seeded_body = json!({
+        "model": "fast",
+        "seed": 42,
+        "messages": [{"role": "user", "content": "Seeded deterministic check"}]
+    });
+    let s1 = client
+        .post(&url)
+        .json(&seeded_body)
+        .send()
+        .await
+        .expect("s1");
+    assert_eq!(
+        s1.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let _ = s1.bytes().await.expect("s1 body");
+
+    let s2 = client
+        .post(&url)
+        .json(&seeded_body)
+        .send()
+        .await
+        .expect("s2");
+    assert_eq!(
+        s2.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    let _ = s2.bytes().await.expect("s2 body");
+
+    let stats = state.storage().cache_stats().await.expect("stats");
+    assert_eq!(stats.stream_entries, 1);
+    assert_eq!(stats.entries, 3);
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+}
+
+#[tokio::test]
+async fn deterministic_mode_bypasses_high_temperature_unless_forced() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("temp_bypass.db");
+
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-cache".to_string(),
+        ttft_ms: 40,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    let (proxy, state) = spawn_proxy_server_with_state(build_cache_test_config(
+        mock.base_url(),
+        db_path,
+        CacheMode::Deterministic,
+        100,
+        3600,
+    ))
+    .await
+    .expect("proxy starts");
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", proxy.base_url());
+    let creative = json!({
+        "model": "fast",
+        "temperature": 0.9,
+        "messages": [{"role": "user", "content": "Be creative"}]
+    });
+
+    // Both high-temperature calls bypass cache in deterministic mode.
+    for _ in 0..2 {
+        let resp = client.post(&url).json(&creative).send().await.expect("req");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("x-llmtap-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let _ = resp.bytes().await.expect("body");
+    }
+    assert_eq!(
+        state.storage().cache_stats().await.expect("stats").entries,
+        0
+    );
+
+    // X-LLMTap-Cache-Force: 1 forces caching for high-temperature requests.
+    let f1 = client
+        .post(&url)
+        .header("x-llmtap-cache-force", "1")
+        .json(&creative)
+        .send()
+        .await
+        .expect("f1");
+    assert_eq!(
+        f1.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let _ = f1.bytes().await.expect("f1 body");
+
+    let t_hit = Instant::now();
+    let f2 = client
+        .post(&url)
+        .header("x-llmtap-cache-force", "1")
+        .json(&creative)
+        .send()
+        .await
+        .expect("f2");
+    assert_eq!(
+        f2.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    let _ = f2.bytes().await.expect("f2 body");
+    assert!(t_hit.elapsed() < Duration::from_millis(10));
+
+    // X-LLMTap-Cache-Bypass: 1 overrides even forced / cached entries.
+    let b = client
+        .post(&url)
+        .header("x-llmtap-cache-force", "1")
+        .header("x-llmtap-cache-bypass", "1")
+        .json(&creative)
+        .send()
+        .await
+        .expect("bypass");
+    assert_eq!(
+        b.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("BYPASS")
+    );
+    let _ = b.bytes().await.expect("bypass body");
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+}
+
+#[tokio::test]
+async fn all_mode_off_mode_and_live_atomic_mode_switching() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("modes.db");
+
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-cache".to_string(),
+        ttft_ms: 10,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    let (proxy, state) = spawn_proxy_server_with_state(build_cache_test_config(
+        mock.base_url(),
+        db_path,
+        CacheMode::All,
+        100,
+        3600,
+    ))
+    .await
+    .expect("proxy starts");
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", proxy.base_url());
+    let body = json!({
+        "model": "fast",
+        "temperature": 0.9,
+        "messages": [{"role": "user", "content": "Cache mode matrix"}]
+    });
+
+    // Mode=all caches temperature=0.9
+    let r1 = client.post(&url).json(&body).send().await.expect("r1");
+    assert_eq!(
+        r1.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let _ = r1.bytes().await.expect("r1 body");
+
+    let r2 = client.post(&url).json(&body).send().await.expect("r2");
+    assert_eq!(
+        r2.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    let _ = r2.bytes().await.expect("r2 body");
+
+    // Mode=all honors X-LLMTap-Cache-Bypass: 1
+    let bypassed = client
+        .post(&url)
+        .header("x-llmtap-cache-bypass", "1")
+        .json(&body)
+        .send()
+        .await
+        .expect("bypassed");
+    assert_eq!(
+        bypassed
+            .headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("BYPASS")
+    );
+    let _ = bypassed.bytes().await.expect("bypassed body");
+
+    // Live switch to Off via atomic toggle: returns BYPASS and still stores trace.
+    assert_eq!(state.cycle_cache_mode(), CacheMode::Off);
+    let off_resp = client.post(&url).json(&body).send().await.expect("off");
+    assert_eq!(
+        off_resp
+            .headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("BYPASS")
+    );
+    let _ = off_resp.bytes().await.expect("off body");
+    assert_eq!(state.cycle_cache_mode(), CacheMode::Deterministic);
+    assert_eq!(
+        state
+            .storage()
+            .list_traces(TraceQuery {
+                limit: 10,
+                model: None,
+                tools_only: false,
+            })
+            .await
+            .expect("traces")
+            .len(),
+        4
+    );
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+}
+
+#[tokio::test]
+async fn cache_ttl_expiry_and_lru_eviction_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ttl_db = dir.path().join("ttl.db");
+    let lru_db = dir.path().join("lru.db");
+
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-cache".to_string(),
+        ttft_ms: 0,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+    let client = reqwest::Client::new();
+
+    // Part A: TTL expiry (ttl_secs = 1)
+    let (ttl_proxy, _) = spawn_proxy_server_with_state(build_cache_test_config(
+        mock.base_url(),
+        ttl_db,
+        CacheMode::Deterministic,
+        10,
+        1,
+    ))
+    .await
+    .expect("ttl proxy starts");
+    let ttl_url = format!("{}/v1/chat/completions", ttl_proxy.base_url());
+    let req_a = json!({
+        "model": "fast",
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "Prompt A"}]
+    });
+
+    let r1 = client.post(&ttl_url).json(&req_a).send().await.expect("r1");
+    assert_eq!(
+        r1.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let _ = r1.bytes().await.expect("b1");
+
+    let r2 = client.post(&ttl_url).json(&req_a).send().await.expect("r2");
+    assert_eq!(
+        r2.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    let _ = r2.bytes().await.expect("b2");
+
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let r3 = client.post(&ttl_url).json(&req_a).send().await.expect("r3");
+    assert_eq!(
+        r3.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let _ = r3.bytes().await.expect("b3");
+    ttl_proxy.shutdown().await.expect("ttl proxy shutdown");
+
+    // Part B: LRU eviction (max_entries = 2): insert A, B -> hit A -> insert C => evicts B.
+    let (lru_proxy, _) = spawn_proxy_server_with_state(build_cache_test_config(
+        mock.base_url(),
+        lru_db,
+        CacheMode::Deterministic,
+        2,
+        3600,
+    ))
+    .await
+    .expect("lru proxy starts");
+    let lru_url = format!("{}/v1/chat/completions", lru_proxy.base_url());
+    let req_b = json!({
+        "model": "fast",
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "Prompt B"}]
+    });
+    let req_c = json!({
+        "model": "fast",
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "Prompt C"}]
+    });
+
+    for (req, expected) in [
+        (&req_a, "MISS"),
+        (&req_b, "MISS"),
+        (&req_a, "HIT"),
+        (&req_c, "MISS"),
+        (&req_a, "HIT"),
+        (&req_c, "HIT"),
+        (&req_b, "MISS"),
+    ] {
+        let resp = client
+            .post(&lru_url)
+            .json(req)
+            .send()
+            .await
+            .expect("lru req");
+        assert_eq!(
+            resp.headers()
+                .get("x-llmtap-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected)
+        );
+        let _ = resp.bytes().await.expect("lru body");
+    }
+
+    lru_proxy.shutdown().await.expect("lru proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+}
+
+#[tokio::test]
+async fn cli_cache_stats_and_clear_commands() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("cli_cache.db");
+
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-cache".to_string(),
+        ttft_ms: 0,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    let (proxy, _state) = spawn_proxy_server_with_state(build_cache_test_config(
+        mock.base_url(),
+        db_path.clone(),
+        CacheMode::Deterministic,
+        10,
+        3600,
+    ))
+    .await
+    .expect("proxy starts");
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", proxy.base_url());
+    let req = json!({
+        "model": "fast",
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "CLI stats test"}]
+    });
+
+    for _ in 0..2 {
+        let _ = client
+            .post(&url)
+            .json(&req)
+            .send()
+            .await
+            .expect("req")
+            .bytes()
+            .await
+            .expect("body");
+    }
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+
+    let bin = env!("CARGO_BIN_EXE_llmtap");
+    let db_arg = db_path.to_str().expect("utf8 db path");
+
+    Command::new(bin)
+        .args(["cache", "stats", "--db-path", db_arg])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Cache entries:  1 (0 streaming)"))
+        .stdout(predicate::str::contains("Total hits:     1"))
+        .stdout(predicate::str::contains("Stored traces:  2"));
+
+    Command::new(bin)
+        .args([
+            "cache",
+            "clear",
+            "--older-than-days",
+            "7",
+            "--db-path",
+            db_arg,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Cleared 0 cache entries older than 7 day(s)",
+        ));
+
+    Command::new(bin)
+        .args(["cache", "clear", "--db-path", db_arg])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Cleared 1 cache entries"));
+
+    Command::new(bin)
+        .args(["cache", "stats", "--db-path", db_arg])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Cache entries:  0 (0 streaming)"));
+}
