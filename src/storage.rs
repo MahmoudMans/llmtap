@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderMap;
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -16,6 +16,7 @@ use crate::proxy::CompletedTrace;
 
 pub const HEADER_CACHE_FORCE: &str = "x-llmtap-cache-force";
 pub const HEADER_CACHE_BYPASS: &str = "x-llmtap-cache-bypass";
+pub const MAX_TRACE_LIST_LIMIT: usize = 10_000;
 
 const CACHE_KEY_FIELDS: &[&str] = &[
     "messages",
@@ -303,12 +304,14 @@ static GLOBAL_LAST_TS_US: AtomicI64 = AtomicI64::new(0);
 pub struct Storage {
     path: PathBuf,
     conn: Arc<Mutex<Connection>>,
+    read_conn: Option<Arc<Mutex<Connection>>>,
 }
 
 impl Storage {
     /// Opens (or initializes) the SQLite store synchronously with WAL mode and schema setup.
     pub fn open_sync(path: &Path) -> Result<Self> {
-        let conn = if path == Path::new(":memory:") {
+        let is_memory = path == Path::new(":memory:");
+        let conn = if is_memory {
             Connection::open_in_memory().map_err(|err| {
                 LlmtapError::Storage(format!("failed to open in-memory DB: {err}"))
             })?
@@ -328,9 +331,31 @@ impl Storage {
 
         configure_wal_and_schema(&conn)?;
 
+        let read_conn = if is_memory {
+            None
+        } else {
+            let rc = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
+                |err| {
+                    LlmtapError::Storage(format!(
+                        "failed to open read-only SQLite '{}': {err}",
+                        path.display()
+                    ))
+                },
+            )?;
+            rc.execute_batch(
+                "PRAGMA busy_timeout=5000;
+                 PRAGMA query_only=ON;",
+            )
+            .map_err(|err| {
+                LlmtapError::Storage(format!("failed to configure read-only PRAGMAs: {err}"))
+            })?;
+            Some(Arc::new(Mutex::new(rc)))
+        };
+
         Ok(Self {
             path: path.to_path_buf(),
             conn: Arc::new(Mutex::new(conn)),
+            read_conn,
         })
     }
 
@@ -362,6 +387,22 @@ impl Storage {
             let mut guard = conn
                 .lock()
                 .map_err(|_| LlmtapError::Storage("SQLite connection mutex poisoned".into()))?;
+            op(&mut guard)
+        })
+        .await
+        .map_err(|err| LlmtapError::Storage(format!("SQLite blocking task failed: {err}")))?
+    }
+
+    async fn run_read_blocking<T, F>(&self, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
+        let conn = Arc::clone(self.read_conn.as_ref().unwrap_or(&self.conn));
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().map_err(|_| {
+                LlmtapError::Storage("SQLite read connection mutex poisoned".into())
+            })?;
             op(&mut guard)
         })
         .await
@@ -428,7 +469,7 @@ impl Storage {
     /// Fetches a single trace by ID.
     pub async fn get_trace(&self, trace_id: &str) -> Result<Option<StoredTrace>> {
         let trace_id = trace_id.to_string();
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             conn.query_row(
                 "SELECT id, ts, backend, model, endpoint, stream, cache_hit, status_code,
                         ttft_ms, total_ms, itl_p50_ms, itl_p95_ms,
@@ -447,8 +488,9 @@ impl Storage {
 
     /// Lists traces ordered newest-first with optional model and tool-call filters.
     pub async fn list_traces(&self, query: TraceQuery) -> Result<Vec<StoredTrace>> {
-        self.run_blocking(move |conn| {
-            let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
+        self.run_read_blocking(move |conn| {
+            let clamped_limit = query.limit.min(MAX_TRACE_LIST_LIMIT);
+            let limit = i64::try_from(clamped_limit).unwrap_or(MAX_TRACE_LIST_LIMIT as i64);
             let sql = match (&query.model, query.tools_only) {
                 (Some(_), true) => {
                     "SELECT id, ts, backend, model, endpoint, stream, cache_hit, status_code,
@@ -524,6 +566,24 @@ impl Storage {
     pub async fn cache_get(&self, cache_key: &str, ttl_secs: u64) -> Result<Option<CacheEntry>> {
         let key = cache_key.to_string();
         let ttl_us = secs_to_micros_clamped(ttl_secs);
+
+        if self.read_conn.is_some() {
+            let key_for_read = key.clone();
+            let exists: Option<i64> = self
+                .run_read_blocking(move |conn| {
+                    conn.query_row(
+                        "SELECT created_at FROM cache WHERE cache_key = ?1",
+                        params![key_for_read],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| LlmtapError::Storage(format!("failed to query cache: {err}")))
+                })
+                .await?;
+            if exists.is_none() {
+                return Ok(None);
+            }
+        }
 
         self.run_blocking(move |conn| {
             let created_at: Option<i64> = conn
@@ -695,7 +755,7 @@ impl Storage {
     /// Aggregates cache and trace statistics directly from SQLite.
     pub async fn cache_stats(&self) -> Result<CacheStats> {
         let db_path = self.path.clone();
-        self.run_blocking(move |conn| {
+        self.run_read_blocking(move |conn| {
             let (entries, stream_entries, total_hits, total_bytes): (i64, i64, i64, i64) = conn
                 .query_row(
                     "SELECT
@@ -815,6 +875,7 @@ fn configure_wal_and_schema(conn: &Connection) -> Result<()> {
              );
              CREATE INDEX IF NOT EXISTS idx_traces_ts ON traces (ts DESC);
              CREATE INDEX IF NOT EXISTS idx_traces_model ON traces (model);
+             CREATE INDEX IF NOT EXISTS idx_traces_model_ts ON traces (model, ts DESC);
 
              CREATE TABLE IF NOT EXISTS cache (
                  cache_key TEXT PRIMARY KEY,
@@ -1614,5 +1675,90 @@ mod tests {
             canonical_json_string(&two_pow_63_float),
             "2^63 float must not saturate to i64::MAX in canonical JSON"
         );
+    }
+
+    #[tokio::test]
+    async fn wal_reads_succeed_without_blocking_while_writer_mutex_is_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("wal_read_split.db");
+        let storage = Storage::open(&db_path).await.expect("open storage");
+
+        let trace = sample_trace("t-wal", "2026-12-28T01:00:00Z", "mock-fast", false);
+        storage.insert_trace(trace.clone()).await.expect("insert");
+        storage
+            .cache_put(
+                "k-wal".into(),
+                "mock-fast".into(),
+                false,
+                "{}".into(),
+                b"hello".to_vec(),
+                10,
+                3600,
+            )
+            .await
+            .expect("cache_put");
+
+        // Hold the writer mutex on a separate OS thread while running concurrent reads.
+        let writer_conn = Arc::clone(&storage.conn);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = writer_conn.lock().expect("lock writer mutex");
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().expect("writer mutex acquired");
+
+        let read_res = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let loaded = storage.get_trace("t-wal").await?.expect("trace exists");
+            assert_eq!(loaded.id, trace.id);
+
+            let listed = storage
+                .list_traces(TraceQuery {
+                    limit: usize::MAX,
+                    model: Some("mock-fast".to_string()),
+                    tools_only: false,
+                })
+                .await?;
+            assert_eq!(listed.len(), 1);
+
+            let stats = storage.cache_stats().await?;
+            assert_eq!(stats.trace_count, 1);
+            assert_eq!(stats.entries, 1);
+
+            let miss = storage.cache_get("missing-key", 3600).await?;
+            assert!(miss.is_none());
+            Ok::<(), LlmtapError>(())
+        })
+        .await;
+
+        let _ = release_tx.send(());
+        holder.join().expect("holder thread joined");
+
+        read_res
+            .expect("WAL reads must not block behind writer mutex")
+            .expect("WAL reads succeeded");
+    }
+
+    #[tokio::test]
+    async fn schema_creates_composite_model_ts_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(dir.path().join("idx.db"))
+            .await
+            .expect("open");
+        let has_idx: bool = storage
+            .run_read_blocking(|conn| {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_traces_model_ts'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+                Ok(count == 1)
+            })
+            .await
+            .expect("query sqlite_master");
+        assert!(has_idx, "expected idx_traces_model_ts index to exist");
     }
 }
