@@ -4,10 +4,11 @@ use std::path::PathBuf;
 use chrono::Utc;
 use clap::Parser;
 use llmtap::cli::{CacheCommand, Cli, Commands, TracesCommand};
-use llmtap::config::DEFAULT_DB_PATH;
+use llmtap::config::{DEFAULT_BIND, DEFAULT_DB_PATH};
 use llmtap::{
-    format_trace_detail, format_traces_table, install_terminal_panic_hook, restore_terminal,
-    run_bench, run_mock_server, run_proxy_server, Config, LlmtapError, Result, Storage, TraceQuery,
+    format_trace_detail, format_trace_export, format_traces_table, install_terminal_panic_hook,
+    restore_terminal, run_bench, run_mock_server, run_proxy_server, CompletedTrace, Config,
+    LlmtapError, Result, Storage, TraceQuery,
 };
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
@@ -197,9 +198,23 @@ async fn run(cli: Cli) -> Result<()> {
                 print!("{}", format_trace_detail(&trace));
                 Ok(())
             }
-            TracesCommand::Export { .. } => Err(LlmtapError::NotImplemented(
-                "llmtap traces export is being wired next".to_string(),
-            )),
+            TracesCommand::Export {
+                trace_id,
+                format,
+                db_path,
+            } => {
+                let path = resolve_db_path(db_path);
+                let storage = Storage::open(&path).await?;
+                let stored = storage.get_trace(&trace_id).await?.ok_or_else(|| {
+                    LlmtapError::NotFound(format!("trace '{trace_id}' not found"))
+                })?;
+                let bind_addr = Config::load(None)
+                    .map(|c| c.server.bind)
+                    .unwrap_or_else(|_| DEFAULT_BIND.to_string());
+                let completed = CompletedTrace::from(stored);
+                print!("{}", format_trace_export(&completed, &bind_addr, format));
+                Ok(())
+            }
         },
         Commands::Replay(_) => Err(LlmtapError::NotImplemented(
             "llmtap replay is scheduled for Milestone 7".to_string(),

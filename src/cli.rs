@@ -537,4 +537,56 @@ mod tests {
         assert!(detail.contains("#0 get_weather (call_1) [valid JSON]"));
         assert!(detail.contains("Tunis"));
     }
+
+    #[test]
+    fn shared_trace_export_formats_stored_trace_as_curl_json_and_md() {
+        let tc = AssembledToolCall::from_parts(
+            0,
+            "call_exp".to_string(),
+            "function".to_string(),
+            "get_weather".to_string(),
+            r#"{"city":"Tunis"}"#.to_string(),
+        );
+        let stored = StoredTrace {
+            id: "exp-0001".to_string(),
+            ts: "2026-12-28T01:02:03Z".to_string(),
+            backend: "mock".to_string(),
+            model: "mock-fast".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            stream: true,
+            cache_hit: false,
+            status_code: 200,
+            ttft_ms: Some(30.0),
+            total_ms: 120.0,
+            itl_p50_ms: Some(15.0),
+            itl_p95_ms: Some(20.0),
+            prompt_tokens: 8,
+            completion_tokens: 12,
+            usage_estimated: false,
+            tok_per_sec: Some(60.0),
+            has_tool_calls: true,
+            request_json: r#"{"model":"fast","stream":true,"messages":[{"role":"user","content":"it's sunny"}]}"#.to_string(),
+            response_json: None,
+            assembled_text: "Checking weather".to_string(),
+            tool_calls_json: Some(serde_json::to_string(&vec![tc]).expect("tc json")),
+            error_msg: None,
+        };
+        let completed = crate::proxy::CompletedTrace::from(stored);
+
+        let curl =
+            crate::tui::format_trace_export(&completed, "127.0.0.1:8080", ExportFormat::Curl);
+        assert!(curl.contains("curl -sS -N -X POST 'http://127.0.0.1:8080/v1/chat/completions'"));
+        assert!(curl.contains("it'\\''s sunny"));
+
+        let json_out =
+            crate::tui::format_trace_export(&completed, "127.0.0.1:8080", ExportFormat::Json);
+        let parsed: Value = serde_json::from_str(&json_out).expect("valid exported json");
+        assert_eq!(parsed["id"], "exp-0001");
+        assert_eq!(parsed["tool_calls"][0]["function"]["name"], "get_weather");
+
+        let md = crate::tui::format_trace_export(&completed, "127.0.0.1:8080", ExportFormat::Md);
+        assert!(md.contains("# llmtap Trace `exp-0001`"));
+        assert!(md.contains("## Tool Calls"));
+        assert!(md.contains("get_weather"));
+    }
 }
