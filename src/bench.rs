@@ -20,6 +20,10 @@ use crate::storage::HEADER_CACHE_BYPASS;
 const BENCH_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const BENCH_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 const BENCH_POST_DONE_EOF_GRACE: Duration = Duration::from_millis(250);
+const BENCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const BENCH_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BENCH_ERROR_BYTES: usize = 64 * 1024;
+const MAX_BENCH_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Single benchmark case loaded from a JSONL prompt suite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -354,11 +358,84 @@ fn build_request_payload(prompt: &BenchPrompt, model: &str) -> Value {
     Value::Object(obj)
 }
 
+async fn read_bounded_error_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+) -> (String, bool) {
+    let mut buf = Vec::new();
+    let timed_out = tokio::time::timeout(timeout, async {
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            let remaining = max_bytes.saturating_sub(buf.len());
+            if remaining == 0 {
+                break;
+            }
+            let to_copy = chunk.len().min(remaining);
+            buf.extend_from_slice(&chunk[..to_copy]);
+            if buf.len() >= max_bytes {
+                break;
+            }
+        }
+    })
+    .await
+    .is_err();
+
+    (String::from_utf8_lossy(&buf).into_owned(), timed_out)
+}
+
+async fn read_bounded_json_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let res = tokio::time::timeout(timeout, async {
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > max_bytes {
+                        return Err(format!("body exceeded {max_bytes} byte limit"));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => return Ok(()),
+                Err(err) => return Err(format!("body read error: {err}")),
+            }
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => Ok(buf),
+        Ok(Err(msg)) => Err(msg),
+        Err(_) => Err("body read timeout".to_string()),
+    }
+}
+
 async fn run_single_iteration(
     client: &reqwest::Client,
     target: &BenchTarget,
     prompt: &BenchPrompt,
     run_index: usize,
+) -> BenchRunResult {
+    run_single_iteration_with_timeouts(
+        client,
+        target,
+        prompt,
+        run_index,
+        BENCH_HEADER_TIMEOUT,
+        BENCH_CHUNK_TIMEOUT,
+    )
+    .await
+}
+
+async fn run_single_iteration_with_timeouts(
+    client: &reqwest::Client,
+    target: &BenchTarget,
+    prompt: &BenchPrompt,
+    run_index: usize,
+    header_timeout: Duration,
+    chunk_timeout: Duration,
 ) -> BenchRunResult {
     let url = join_url(&target.base_url, "/v1/chat/completions");
     let payload = build_request_payload(prompt, &target.model);
@@ -366,7 +443,7 @@ async fn run_single_iteration(
     let req_start = Instant::now();
 
     let send_res = tokio::time::timeout(
-        BENCH_HEADER_TIMEOUT,
+        header_timeout,
         client
             .post(&url)
             .header(HEADER_CACHE_BYPASS, "1")
@@ -397,12 +474,23 @@ async fn run_single_iteration(
 
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let (body, timed_out) =
+            read_bounded_error_body(resp, MAX_BENCH_ERROR_BYTES, chunk_timeout).await;
+        let trimmed = body.trim();
+        let detail = if timed_out {
+            if trimmed.is_empty() {
+                "(error body timed out)".to_string()
+            } else {
+                format!("{trimmed} (error body timed out)")
+            }
+        } else {
+            trimmed.to_string()
+        };
         return failed_run(
             run_index,
             req_start.elapsed().as_secs_f64() * 1000.0,
             prompt,
-            format!("HTTP {}: {}", status.as_u16(), body.trim()),
+            format!("HTTP {}: {}", status.as_u16(), detail),
         );
     }
 
@@ -414,25 +502,18 @@ async fn run_single_iteration(
 
     let (ttft_ms, total_ms, tok_per_sec, completion_tokens, assembled_text, tool_calls) = if is_json
     {
-        let bytes = match tokio::time::timeout(BENCH_CHUNK_TIMEOUT, resp.bytes()).await {
-            Ok(Ok(b)) => b,
-            Ok(Err(err)) => {
-                return failed_run(
-                    run_index,
-                    req_start.elapsed().as_secs_f64() * 1000.0,
-                    prompt,
-                    format!("body read error: {err}"),
-                );
-            }
-            Err(_) => {
-                return failed_run(
-                    run_index,
-                    req_start.elapsed().as_secs_f64() * 1000.0,
-                    prompt,
-                    "body read timeout".to_string(),
-                );
-            }
-        };
+        let bytes =
+            match read_bounded_json_body(resp, MAX_BENCH_RESPONSE_BYTES, chunk_timeout).await {
+                Ok(b) => b,
+                Err(msg) => {
+                    return failed_run(
+                        run_index,
+                        req_start.elapsed().as_secs_f64() * 1000.0,
+                        prompt,
+                        msg,
+                    );
+                }
+            };
         let elapsed_ms = req_start.elapsed().as_secs_f64() * 1000.0;
         let parsed: Value = match serde_json::from_slice(&bytes) {
             Ok(v) => v,
@@ -482,9 +563,9 @@ async fn run_single_iteration(
         let mut timed_out = false;
         loop {
             let wait = if collector.is_done() {
-                BENCH_POST_DONE_EOF_GRACE
+                chunk_timeout.min(BENCH_POST_DONE_EOF_GRACE)
             } else {
-                BENCH_CHUNK_TIMEOUT
+                chunk_timeout
             };
             match tokio::time::timeout(wait, resp.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
@@ -723,6 +804,8 @@ pub async fn execute_benchmark(
 
     let client = reqwest::Client::builder()
         .tcp_nodelay(true)
+        .connect_timeout(BENCH_CONNECT_TIMEOUT)
+        .pool_idle_timeout(BENCH_POOL_IDLE_TIMEOUT)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -1048,14 +1131,26 @@ pub fn write_reports(
 
 /// CLI entrypoint for `llmtap bench`.
 pub async fn run_bench(args: BenchArgs) -> Result<BenchReport> {
-    let prompts = load_prompts_jsonl(&args.prompts)?;
+    let prompts_path = args.prompts.clone();
+    let prompts = tokio::task::spawn_blocking(move || load_prompts_jsonl(&prompts_path))
+        .await
+        .map_err(|err| LlmtapError::Internal(format!("prompt load task failed: {err}")))??;
     let targets = parse_targets(&args.target)?;
     let source = args.prompts.display().to_string();
 
     let report = execute_benchmark(&prompts, &targets, args.warmup, args.runs, source).await?;
     print!("{}", format_terminal_summary(&report));
 
-    write_reports(&report, args.out_md.as_deref(), args.out_json.as_deref())?;
+    if args.out_md.is_some() || args.out_json.is_some() {
+        let report_for_write = report.clone();
+        let out_md = args.out_md.clone();
+        let out_json = args.out_json.clone();
+        tokio::task::spawn_blocking(move || {
+            write_reports(&report_for_write, out_md.as_deref(), out_json.as_deref())
+        })
+        .await
+        .map_err(|err| LlmtapError::Internal(format!("report write task failed: {err}")))??;
+    }
     if let Some(ref md_path) = args.out_md {
         println!("Saved Markdown report: {}", md_path.display());
     }
@@ -1399,5 +1494,160 @@ mod tests {
         report.prompts[0].results[0].model = "a\nb|c`d".to_string();
         let md_nl = render_markdown_report(&report);
         assert_eq!(md_nl.matches("`a b\\|c\\`d`").count(), 3);
+    }
+
+    #[tokio::test]
+    async fn error_body_stalled_http_500_times_out_cleanly() {
+        use axum::body::Body;
+        use axum::http::StatusCode;
+        use axum::response::Response;
+        use axum::routing::post;
+        use axum::Router;
+        use bytes::Bytes;
+        use futures_util::stream;
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let stalled = stream::once(async {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok::<Bytes, std::io::Error>(Bytes::from_static(b"late error"))
+                });
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from_stream(stalled))
+                    .expect("500 response")
+            }),
+        );
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(BENCH_CONNECT_TIMEOUT)
+            .build()
+            .expect("client");
+        let target = BenchTarget {
+            name: "stalled".to_string(),
+            base_url: format!("http://{addr}"),
+            model: "m1".to_string(),
+        };
+        let prompt = BenchPrompt {
+            id: "p1".to_string(),
+            messages: None,
+            prompt: Some("hello".to_string()),
+            tools: None,
+            expect_json: false,
+            expect_tool: None,
+            temperature: None,
+            max_tokens: None,
+        };
+
+        let start = Instant::now();
+        let res = run_single_iteration_with_timeouts(
+            &client,
+            &target,
+            &prompt,
+            1,
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stalled 500 error body should time out promptly, took {elapsed:?}"
+        );
+        let err = res.error.expect("run must fail on HTTP 500");
+        assert!(err.starts_with("HTTP 500:"), "got: {err}");
+        assert!(err.contains("timed out"), "got: {err}");
+
+        let _ = tx.send(());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn error_body_oversized_http_500_is_bounded_to_64_kib() {
+        use axum::body::Body;
+        use axum::http::StatusCode;
+        use axum::response::Response;
+        use axum::routing::post;
+        use axum::Router;
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let giant_len = 256 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                let payload = "E".repeat(giant_len);
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from(payload))
+                    .expect("500 response")
+            }),
+        );
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(BENCH_CONNECT_TIMEOUT)
+            .build()
+            .expect("client");
+        let target = BenchTarget {
+            name: "giant".to_string(),
+            base_url: format!("http://{addr}"),
+            model: "m1".to_string(),
+        };
+        let prompt = BenchPrompt {
+            id: "p1".to_string(),
+            messages: None,
+            prompt: Some("hello".to_string()),
+            tools: None,
+            expect_json: false,
+            expect_tool: None,
+            temperature: None,
+            max_tokens: None,
+        };
+
+        let res = run_single_iteration_with_timeouts(
+            &client,
+            &target,
+            &prompt,
+            1,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await;
+
+        let err = res.error.expect("run must fail on HTTP 500");
+        assert!(err.starts_with("HTTP 500: "), "got prefix: {}", &err[..32]);
+        let body_part = err.strip_prefix("HTTP 500: ").expect("prefix");
+        assert_eq!(
+            body_part.len(),
+            MAX_BENCH_ERROR_BYTES,
+            "error body snippet must be capped at 64 KiB"
+        );
+
+        let _ = tx.send(());
+        let _ = handle.await;
     }
 }
