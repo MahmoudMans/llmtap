@@ -10,6 +10,14 @@ pub const DEFAULT_MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of distinct tool-call slots tracked per stream to bound memory usage.
 pub const DEFAULT_MAX_TOOL_CALLS: usize = 1024;
+/// Maximum assembled text retained per stream in [`SseCollector`] (16 MiB).
+pub const MAX_ASSEMBLED_TEXT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum cumulative tool-call `function.arguments` retained per stream in [`SseCollector`] (16 MiB).
+pub const MAX_TOOL_ARGS_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum byte length for each tool-call metadata field (`id`, `type`, `function.name`) (64 KiB).
+pub const MAX_TOOL_METADATA_BYTES: usize = 64 * 1024;
+/// Maximum ITL samples retained in [`SseCollector`] via deterministic reservoir sampling.
+pub const MAX_ITL_SAMPLES: usize = 16_384;
 /// Upper bound for placing an upstream `delta.tool_calls[*].index` directly into the slot map;
 /// larger sparse indices are remapped into dense sequential slots for deterministic ordering.
 const MAX_DIRECT_TOOL_INDEX: u64 = 1024;
@@ -478,6 +486,9 @@ pub fn estimate_tokens_from_bytes(byte_len: usize) -> u64 {
 
 /// Computes a linear-interpolated (R-7) percentile for `p` in `[0.0, 1.0]` over finite samples.
 pub fn compute_percentile(samples: &[f64], p: f64) -> Option<f64> {
+    if !p.is_finite() {
+        return None;
+    }
     let mut finite: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
     if finite.is_empty() {
         return None;
@@ -489,6 +500,31 @@ pub fn compute_percentile(samples: &[f64], p: f64) -> Option<f64> {
     let hi = idx.ceil() as usize;
     let frac = idx - lo as f64;
     Some(finite[lo] + frac * (finite[hi] - finite[lo]))
+}
+
+fn truncate_str_to_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn push_str_with_budget(dst: &mut String, src: &str, max_additional_bytes: usize) -> usize {
+    if max_additional_bytes == 0 || src.is_empty() {
+        return 0;
+    }
+    let slice = truncate_str_to_utf8_bytes(src, max_additional_bytes);
+    dst.push_str(slice);
+    slice.len()
+}
+
+fn push_str_capped(dst: &mut String, src: &str, max_total_bytes: usize) -> usize {
+    let remaining = max_total_bytes.saturating_sub(dst.len());
+    push_str_with_budget(dst, src, remaining)
 }
 
 #[derive(Debug, Default)]
@@ -563,7 +599,12 @@ pub struct SseCollector {
     first_token_at: Option<Instant>,
     last_token_at: Option<Instant>,
     itl_samples_ms: Vec<f64>,
+    itl_total_samples: u64,
+    itl_rng_state: u64,
     assembled_text: String,
+    observed_text_bytes: usize,
+    total_tool_args_bytes: usize,
+    observed_tool_args_bytes: usize,
     tool_call_builders: BTreeMap<usize, ToolCallBuilder>,
     /// O(1) index from non-empty tool-call `id` to its builder slot in `tool_call_builders`.
     tool_slots_by_id: HashMap<String, usize>,
@@ -602,7 +643,12 @@ impl SseCollector {
             first_token_at: None,
             last_token_at: None,
             itl_samples_ms: Vec::new(),
+            itl_total_samples: 0,
+            itl_rng_state: 0x9E37_79B9_7F4A_7C15,
             assembled_text: String::new(),
+            observed_text_bytes: 0,
+            total_tool_args_bytes: 0,
+            observed_tool_args_bytes: 0,
             tool_call_builders: BTreeMap::new(),
             tool_slots_by_id: HashMap::new(),
             active_tool_slots: BTreeMap::new(),
@@ -681,11 +727,9 @@ impl SseCollector {
             None
         };
 
-        let tool_output_bytes: usize = tool_calls
-            .iter()
-            .map(|tc| tc.function.name.len() + tc.function.arguments.len())
-            .sum();
-        let output_bytes = self.assembled_text.len() + tool_output_bytes;
+        let tool_name_bytes: usize = tool_calls.iter().map(|tc| tc.function.name.len()).sum();
+        let tool_output_bytes = tool_name_bytes.saturating_add(self.observed_tool_args_bytes);
+        let output_bytes = self.observed_text_bytes.saturating_add(tool_output_bytes);
         let est_prompt = estimate_tokens_from_bytes(self.prompt_bytes);
         let est_completion = if output_bytes > 0 {
             estimate_tokens_from_bytes(output_bytes)
@@ -798,7 +842,13 @@ impl SseCollector {
             if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
                 if let Some(content) = delta.get("content").and_then(Value::as_str) {
                     if !content.is_empty() {
-                        self.assembled_text.push_str(content);
+                        self.observed_text_bytes =
+                            self.observed_text_bytes.saturating_add(content.len());
+                        push_str_capped(
+                            &mut self.assembled_text,
+                            content,
+                            MAX_ASSEMBLED_TEXT_BYTES,
+                        );
                         emitted_token = true;
                     }
                 }
@@ -813,7 +863,8 @@ impl SseCollector {
             } else if let Some(text) = choice.get("text").and_then(Value::as_str) {
                 // Legacy `/v1/completions` SSE chunk
                 if !text.is_empty() {
-                    self.assembled_text.push_str(text);
+                    self.observed_text_bytes = self.observed_text_bytes.saturating_add(text.len());
+                    push_str_capped(&mut self.assembled_text, text, MAX_ASSEMBLED_TEXT_BYTES);
                     emitted_token = true;
                 }
             }
@@ -824,11 +875,27 @@ impl SseCollector {
                 self.first_token_at = Some(now);
             }
             if let Some(prev) = self.last_token_at {
-                self.itl_samples_ms
-                    .push(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+                let sample = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+                self.record_itl_sample(sample);
             }
             self.last_token_at = Some(now);
             self.token_chunk_count += 1;
+        }
+    }
+
+    fn record_itl_sample(&mut self, sample_ms: f64) {
+        self.itl_total_samples = self.itl_total_samples.saturating_add(1);
+        if self.itl_samples_ms.len() < MAX_ITL_SAMPLES {
+            self.itl_samples_ms.push(sample_ms);
+        } else {
+            self.itl_rng_state = self
+                .itl_rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let slot = self.itl_rng_state % self.itl_total_samples;
+            if slot < MAX_ITL_SAMPLES as u64 {
+                self.itl_samples_ms[slot as usize] = sample_ms;
+            }
         }
     }
 
@@ -933,13 +1000,16 @@ impl SseCollector {
             return false;
         };
 
-        let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
-        let call_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let raw_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+        let id = truncate_str_to_utf8_bytes(raw_id, MAX_TOOL_METADATA_BYTES);
+        let raw_call_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let call_type = truncate_str_to_utf8_bytes(raw_call_type, MAX_TOOL_METADATA_BYTES);
         let func_obj = obj.get("function").and_then(Value::as_object);
-        let func_name = func_obj
+        let raw_func_name = func_obj
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let func_name = truncate_str_to_utf8_bytes(raw_func_name, MAX_TOOL_METADATA_BYTES);
         let incoming_args = match func_obj.and_then(|f| f.get("arguments")) {
             Some(Value::String(s)) if !s.is_empty() => IncomingToolArgs::Fragment(s.clone()),
             Some(other) if !other.is_null() && !other.is_string() => {
@@ -997,13 +1067,22 @@ impl SseCollector {
                 // every subsequent argument chunk.
                 if !entry.function_name.is_empty() && func_name.starts_with(&entry.function_name) {
                     entry.function_name.clear();
-                    entry.function_name.push_str(func_name);
-                } else {
-                    entry.function_name.push_str(func_name);
+                    if push_str_capped(&mut entry.function_name, func_name, MAX_TOOL_METADATA_BYTES)
+                        > 0
+                    {
+                        changed = true;
+                    }
+                } else if push_str_capped(
+                    &mut entry.function_name,
+                    func_name,
+                    MAX_TOOL_METADATA_BYTES,
+                ) > 0
+                {
+                    changed = true;
                 }
-                changed = true;
-            } else if entry.function_name.is_empty() {
-                entry.function_name.push_str(func_name);
+            } else if entry.function_name.is_empty()
+                && push_str_capped(&mut entry.function_name, func_name, MAX_TOOL_METADATA_BYTES) > 0
+            {
                 changed = true;
             }
         }
@@ -1013,16 +1092,31 @@ impl SseCollector {
                 if entry.args_from_empty_object_placeholder {
                     if !frag.trim().is_empty() {
                         if frag.trim_start().starts_with('{') {
+                            let old_len = entry.function_arguments.len();
+                            self.total_tool_args_bytes =
+                                self.total_tool_args_bytes.saturating_sub(old_len);
+                            self.observed_tool_args_bytes =
+                                self.observed_tool_args_bytes.saturating_sub(old_len);
                             entry.function_arguments.clear();
-                            entry.function_arguments.push_str(&frag);
-                        } else {
-                            entry.function_arguments.push_str(&frag);
                         }
+                        self.observed_tool_args_bytes =
+                            self.observed_tool_args_bytes.saturating_add(frag.len());
+                        let remaining =
+                            MAX_TOOL_ARGS_BYTES.saturating_sub(self.total_tool_args_bytes);
+                        let added =
+                            push_str_with_budget(&mut entry.function_arguments, &frag, remaining);
+                        self.total_tool_args_bytes =
+                            self.total_tool_args_bytes.saturating_add(added);
                         entry.args_from_empty_object_placeholder = false;
                         changed = true;
                     }
                 } else {
-                    entry.function_arguments.push_str(&frag);
+                    self.observed_tool_args_bytes =
+                        self.observed_tool_args_bytes.saturating_add(frag.len());
+                    let remaining = MAX_TOOL_ARGS_BYTES.saturating_sub(self.total_tool_args_bytes);
+                    let added =
+                        push_str_with_budget(&mut entry.function_arguments, &frag, remaining);
+                    self.total_tool_args_bytes = self.total_tool_args_bytes.saturating_add(added);
                     changed = true;
                 }
             }
@@ -1031,15 +1125,36 @@ impl SseCollector {
                 is_empty_object,
             } => {
                 if entry.function_arguments.is_empty() {
-                    entry.function_arguments = json;
-                    entry.args_from_empty_object_placeholder = is_empty_object;
+                    self.observed_tool_args_bytes =
+                        self.observed_tool_args_bytes.saturating_add(json.len());
+                    let remaining = MAX_TOOL_ARGS_BYTES.saturating_sub(self.total_tool_args_bytes);
+                    let added =
+                        push_str_with_budget(&mut entry.function_arguments, &json, remaining);
+                    self.total_tool_args_bytes = self.total_tool_args_bytes.saturating_add(added);
+                    entry.args_from_empty_object_placeholder =
+                        is_empty_object && added == json.len();
                     changed = true;
                 } else if entry.args_from_empty_object_placeholder && !is_empty_object {
-                    entry.function_arguments = json;
+                    let old_len = entry.function_arguments.len();
+                    self.total_tool_args_bytes = self.total_tool_args_bytes.saturating_sub(old_len);
+                    self.observed_tool_args_bytes = self
+                        .observed_tool_args_bytes
+                        .saturating_sub(old_len)
+                        .saturating_add(json.len());
+                    entry.function_arguments.clear();
+                    let remaining = MAX_TOOL_ARGS_BYTES.saturating_sub(self.total_tool_args_bytes);
+                    let added =
+                        push_str_with_budget(&mut entry.function_arguments, &json, remaining);
+                    self.total_tool_args_bytes = self.total_tool_args_bytes.saturating_add(added);
                     entry.args_from_empty_object_placeholder = false;
                     changed = true;
                 } else if !is_empty_object && entry.function_arguments != json {
-                    entry.function_arguments.push_str(&json);
+                    self.observed_tool_args_bytes =
+                        self.observed_tool_args_bytes.saturating_add(json.len());
+                    let remaining = MAX_TOOL_ARGS_BYTES.saturating_sub(self.total_tool_args_bytes);
+                    let added =
+                        push_str_with_budget(&mut entry.function_arguments, &json, remaining);
+                    self.total_tool_args_bytes = self.total_tool_args_bytes.saturating_add(added);
                     changed = true;
                 }
             }
@@ -2403,5 +2518,160 @@ mod tests {
             assert!(tc.arguments_valid_json);
             assert_eq!(tc.function.parsed_arguments, Some(json!({"n": i})));
         }
+    }
+
+    #[test]
+    fn compute_percentile_returns_none_for_non_finite_p() {
+        let samples = [10.0, 20.0, 30.0];
+        assert_eq!(compute_percentile(&samples, f64::NAN), None);
+        assert_eq!(compute_percentile(&samples, f64::INFINITY), None);
+        assert_eq!(compute_percentile(&samples, f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn collector_caps_assembled_text_preserving_utf8_and_token_estimate() {
+        let start = Instant::now();
+        let mut collector = SseCollector::new(start, 16);
+
+        // Push 16 MiB - 2 bytes of ASCII, then a 4-byte emoji so the boundary splits mid-char,
+        // followed by extra ASCII bytes beyond the cap.
+        let one_mib = "a".repeat(1024 * 1024);
+        for i in 0..15u64 {
+            let payload = json!({
+                "choices": [{"index": 0, "delta": {"content": one_mib}}]
+            });
+            collector.push_chunk_at(
+                format!("data: {payload}\n\n").as_bytes(),
+                start + Duration::from_millis(10 + i),
+            );
+        }
+        let almost_one_mib = "a".repeat(1024 * 1024 - 2);
+        let boundary_payload = json!({
+            "choices": [{"index": 0, "delta": {"content": almost_one_mib}}]
+        });
+        collector.push_chunk_at(
+            format!("data: {boundary_payload}\n\n").as_bytes(),
+            start + Duration::from_millis(30),
+        );
+
+        let extra = format!("🌍{}", "b".repeat(4096));
+        let extra_payload = json!({
+            "choices": [{"index": 0, "delta": {"content": extra}}]
+        });
+        collector.push_chunk_at(
+            format!("data: {extra_payload}\n\n").as_bytes(),
+            start + Duration::from_millis(40),
+        );
+        collector.push_chunk_at(b"data: [DONE]\n\n", start + Duration::from_millis(45));
+
+        let summary = collector.finish_at(start + Duration::from_millis(45));
+        assert!(summary.assembled_text.len() <= MAX_ASSEMBLED_TEXT_BYTES);
+        assert_eq!(summary.assembled_text.len(), MAX_ASSEMBLED_TEXT_BYTES - 2);
+        let expected_observed = 15 * 1024 * 1024 + (1024 * 1024 - 2) + extra.len();
+        assert_eq!(
+            summary.completion_tokens,
+            estimate_tokens_from_bytes(expected_observed)
+        );
+    }
+
+    #[test]
+    fn collector_caps_tool_metadata_tool_args_and_itl_samples() {
+        let start = Instant::now();
+        let mut collector = SseCollector::new(start, 32);
+
+        let huge_id = format!("{}🌍", "i".repeat(MAX_TOOL_METADATA_BYTES + 128));
+        let huge_type = format!("{}🌍", "t".repeat(MAX_TOOL_METADATA_BYTES + 128));
+        let huge_name = format!("{}🌍", "n".repeat(MAX_TOOL_METADATA_BYTES + 128));
+        let first = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": huge_id,
+                        "type": huge_type,
+                        "function": {
+                            "name": huge_name,
+                            "arguments": "{\"k\":\""
+                        }
+                    }]
+                }
+            }]
+        });
+        collector.push_chunk_at(format!("data: {first}\n\n").as_bytes(), start);
+
+        // Exceed MAX_TOOL_ARGS_BYTES across two tool calls using valid 1 MiB fragments.
+        let one_mib_frag = "x".repeat(1024 * 1024);
+        for i in 0..17u64 {
+            let payload = json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": huge_id,
+                            "function": { "arguments": one_mib_frag }
+                        }]
+                    }
+                }]
+            });
+            collector.push_chunk_at(
+                format!("data: {payload}\n\n").as_bytes(),
+                start + Duration::from_millis(1 + i),
+            );
+        }
+
+        // Second tool call after arg budget is exhausted should keep args empty and stay valid/safe.
+        let second = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 1,
+                        "id": "call_second",
+                        "type": "function",
+                        "function": {
+                            "name": "ping",
+                            "arguments": "{\"ok\":true}"
+                        }
+                    }]
+                }
+            }]
+        });
+        collector.push_chunk_at(
+            format!("data: {second}\n\n").as_bytes(),
+            start + Duration::from_millis(30),
+        );
+
+        // Push > MAX_ITL_SAMPLES small content tokens to exercise deterministic reservoir cap.
+        for i in 0..(MAX_ITL_SAMPLES + 512) {
+            let payload = json!({
+                "choices": [{"index": 0, "delta": {"content": "x"}}]
+            });
+            collector.push_chunk_at(
+                format!("data: {payload}\n\n").as_bytes(),
+                start + Duration::from_millis(50 + i as u64),
+            );
+        }
+
+        assert_eq!(collector.itl_samples_ms.len(), MAX_ITL_SAMPLES);
+        assert_eq!(
+            collector.itl_total_samples,
+            (MAX_ITL_SAMPLES + 512 + 18) as u64
+        );
+
+        let summary = collector.finish_at(start + Duration::from_millis(20_000));
+        assert_eq!(summary.tool_calls.len(), 2);
+        let tc0 = &summary.tool_calls[0];
+        assert!(tc0.id.len() <= MAX_TOOL_METADATA_BYTES);
+        assert!(tc0.call_type.len() <= MAX_TOOL_METADATA_BYTES);
+        assert!(tc0.function.name.len() <= MAX_TOOL_METADATA_BYTES);
+        assert!(!tc0.arguments_valid_json);
+        assert_eq!(
+            tc0.function.arguments.len() + summary.tool_calls[1].function.arguments.len(),
+            MAX_TOOL_ARGS_BYTES
+        );
+        assert!(summary.itl_p50_ms.is_some());
+        assert!(summary.itl_p95_ms.is_some());
     }
 }
