@@ -2789,6 +2789,18 @@ fn sanitize_shell_comment(input: &str) -> String {
         .collect()
 }
 
+fn connectable_bind_addr(bind_addr: &str) -> String {
+    if let Ok(addr) = bind_addr.parse::<std::net::SocketAddr>() {
+        if addr.ip().is_unspecified() {
+            return match addr {
+                std::net::SocketAddr::V4(v4) => format!("127.0.0.1:{}", v4.port()),
+                std::net::SocketAddr::V6(v6) => format!("[::1]:{}", v6.port()),
+            };
+        }
+    }
+    bind_addr.to_string()
+}
+
 /// Formats a captured trace as a reproducible `curl` command, structured JSON, or Markdown report.
 pub fn format_trace_export(
     trace: &CompletedTrace,
@@ -2808,7 +2820,8 @@ pub fn format_trace_export(
             } else {
                 "/v1/chat/completions"
             };
-            let url = format!("http://{bind_addr}{endpoint}");
+            let host = connectable_bind_addr(bind_addr);
+            let url = format!("http://{host}{endpoint}");
             let stream_flag = if trace.stream { " -N" } else { "" };
             let quoted_url = shell_single_quote(&url);
             let quoted_body = shell_single_quote(&trace.request_json);
@@ -4648,5 +4661,43 @@ mod tests {
         let _ = err500_task.await;
         let _ = sse_reset_task.await;
         let _ = body_reset_task.await;
+    }
+
+    #[test]
+    fn format_trace_export_normalizes_wildcard_bind_addresses_for_curl() {
+        let trace = make_trace(
+            "wc-1",
+            "2026-12-28T01:00:00Z",
+            "mock",
+            "mock-fast",
+            false,
+            200,
+            json!({"model": "mock-fast", "messages": [{"role": "user", "content": "hi"}]})
+                .to_string(),
+            "hello",
+            Vec::new(),
+        );
+
+        let cases = [
+            ("0.0.0.0:8080", "http://127.0.0.1:8080/v1/chat/completions"),
+            ("[::]:8080", "http://[::1]:8080/v1/chat/completions"),
+            (
+                "127.0.0.1:8080",
+                "http://127.0.0.1:8080/v1/chat/completions",
+            ),
+            ("[::1]:8080", "http://[::1]:8080/v1/chat/completions"),
+            (
+                "192.168.1.5:8080",
+                "http://192.168.1.5:8080/v1/chat/completions",
+            ),
+        ];
+
+        for (bind_addr, expected_url) in cases {
+            let exported = format_trace_export(&trace, bind_addr, ExportFormat::Curl);
+            assert!(
+                exported.contains(expected_url),
+                "for bind_addr={bind_addr:?}, expected {expected_url:?} in:\n{exported}"
+            );
+        }
     }
 }

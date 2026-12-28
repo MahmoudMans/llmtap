@@ -825,3 +825,98 @@ timeout_ms = 5000
         .failure()
         .stderr(predicate::str::contains("failed to read config"));
 }
+
+#[tokio::test]
+async fn cli_traces_export_curl_rewrites_wildcard_binds_to_loopback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("wildcard_export.db");
+    let cfg_v4 = dir.path().join("v4.toml");
+    let cfg_v6 = dir.path().join("v6.toml");
+
+    let storage = Storage::open(&db_path).await.expect("open db");
+    storage
+        .insert_trace(llmtap::StoredTrace {
+            id: "wc-trace-1".to_string(),
+            ts: "2026-12-28T01:00:00Z".to_string(),
+            backend: "mock".to_string(),
+            model: "mock-fast".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            stream: false,
+            cache_hit: false,
+            status_code: 200,
+            ttft_ms: Some(10.0),
+            total_ms: 20.0,
+            itl_p50_ms: None,
+            itl_p95_ms: None,
+            prompt_tokens: 4,
+            completion_tokens: 8,
+            usage_estimated: false,
+            tok_per_sec: Some(40.0),
+            has_tool_calls: false,
+            request_json: r#"{"model":"mock-fast","messages":[{"role":"user","content":"hi"}]}"#
+                .to_string(),
+            response_json: Some(r#"{"choices":[]}"#.to_string()),
+            assembled_text: "hi".to_string(),
+            tool_calls_json: None,
+            error_msg: None,
+        })
+        .await
+        .expect("insert trace");
+    drop(storage);
+
+    let toml_v4 = format!(
+        r#"[server]
+bind = "0.0.0.0:8080"
+allow_lan = true
+
+[cache]
+mode = "deterministic"
+db_path = "{}"
+
+[[backends]]
+name = "mock"
+base_url = "http://127.0.0.1:11435"
+health_path = "/health"
+timeout_ms = 5000
+"#,
+        db_path.display()
+    );
+    let toml_v6 = toml_v4.replace("0.0.0.0:8080", "[::]:8080");
+    std::fs::write(&cfg_v4, toml_v4).expect("write v4 cfg");
+    std::fs::write(&cfg_v6, toml_v6).expect("write v6 cfg");
+
+    let bin = env!("CARGO_BIN_EXE_llmtap");
+    Command::new(bin)
+        .args([
+            "traces",
+            "export",
+            "wc-trace-1",
+            "--format",
+            "curl",
+            "--config",
+            cfg_v4.to_str().expect("v4 utf8"),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "http://127.0.0.1:8080/v1/chat/completions",
+        ))
+        .stdout(predicate::str::contains("0.0.0.0").not());
+
+    Command::new(bin)
+        .args([
+            "traces",
+            "export",
+            "wc-trace-1",
+            "--format",
+            "curl",
+            "--config",
+            cfg_v6.to_str().expect("v6 utf8"),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "http://[::1]:8080/v1/chat/completions",
+        ))
+        .stdout(predicate::str::contains("[::]:8080").not());
+}
