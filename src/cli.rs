@@ -105,11 +105,15 @@ pub enum TracesCommand {
         #[arg(long)]
         json: bool,
         #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
         db_path: Option<PathBuf>,
     },
     /// Show details for a single trace
     Show {
         trace_id: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long)]
         db_path: Option<PathBuf>,
     },
@@ -118,6 +122,8 @@ pub enum TracesCommand {
         trace_id: String,
         #[arg(long, value_enum)]
         format: ExportFormat,
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long)]
         db_path: Option<PathBuf>,
     },
@@ -154,12 +160,16 @@ pub enum CacheCommand {
     /// Display SQLite cache statistics
     Stats {
         #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
         db_path: Option<PathBuf>,
     },
     /// Delete cached responses (all or older than N days)
     Clear {
         #[arg(long)]
         older_than_days: Option<u64>,
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long)]
         db_path: Option<PathBuf>,
     },
@@ -593,6 +603,85 @@ mod tests {
                     ..
                 }
             })
+        ));
+    }
+
+    #[test]
+    fn parses_config_flag_on_traces_and_cache_subcommands() {
+        let list = Cli::try_parse_from(["llmtap", "traces", "list", "--config", "./custom.toml"])
+            .expect("traces list --config");
+        assert!(matches!(
+            list.command,
+            Commands::Traces(TracesArgs {
+                command: TracesCommand::List {
+                    config: Some(ref p),
+                    ..
+                }
+            }) if p == &PathBuf::from("./custom.toml")
+        ));
+
+        let show = Cli::try_parse_from([
+            "llmtap",
+            "traces",
+            "show",
+            "t-1",
+            "--config",
+            "./custom.toml",
+        ])
+        .expect("traces show --config");
+        assert!(matches!(
+            show.command,
+            Commands::Traces(TracesArgs {
+                command: TracesCommand::Show {
+                    config: Some(ref p),
+                    ..
+                }
+            }) if p == &PathBuf::from("./custom.toml")
+        ));
+
+        let export = Cli::try_parse_from([
+            "llmtap",
+            "traces",
+            "export",
+            "t-1",
+            "--format",
+            "curl",
+            "--config",
+            "./custom.toml",
+        ])
+        .expect("traces export --config");
+        assert!(matches!(
+            export.command,
+            Commands::Traces(TracesArgs {
+                command: TracesCommand::Export {
+                    config: Some(ref p),
+                    ..
+                }
+            }) if p == &PathBuf::from("./custom.toml")
+        ));
+
+        let stats = Cli::try_parse_from(["llmtap", "cache", "stats", "--config", "./custom.toml"])
+            .expect("cache stats --config");
+        assert!(matches!(
+            stats.command,
+            Commands::Cache(CacheArgs {
+                command: CacheCommand::Stats {
+                    config: Some(ref p),
+                    ..
+                }
+            }) if p == &PathBuf::from("./custom.toml")
+        ));
+
+        let clear = Cli::try_parse_from(["llmtap", "cache", "clear", "--config", "./custom.toml"])
+            .expect("cache clear --config");
+        assert!(matches!(
+            clear.command,
+            Commands::Cache(CacheArgs {
+                command: CacheCommand::Clear {
+                    config: Some(ref p),
+                    ..
+                }
+            }) if p == &PathBuf::from("./custom.toml")
         ));
     }
 

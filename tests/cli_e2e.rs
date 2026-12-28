@@ -647,3 +647,111 @@ primary = {{ backend = "fast", model = "mock-fast" }}
     slow.shutdown().await.expect("slow shutdown");
     fast.shutdown().await.expect("fast shutdown");
 }
+
+#[tokio::test]
+async fn cli_traces_and_cache_respect_custom_config_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("custom.db");
+    let cfg_path = dir.path().join("custom.toml");
+
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-cfg".to_string(),
+        ttft_ms: 0,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    let cfg_toml = format!(
+        r#"[server]
+bind = "127.0.0.1:9191"
+
+[cache]
+mode = "deterministic"
+db_path = "{}"
+
+[[backends]]
+name = "mock"
+base_url = "{}"
+health_path = "/health"
+timeout_ms = 5000
+"#,
+        db_path.display(),
+        mock.base_url()
+    );
+    std::fs::write(&cfg_path, &cfg_toml).expect("write custom config");
+
+    let mut proxy_cfg = Config::from_toml_str(&cfg_toml).expect("config parses");
+    proxy_cfg.server.bind = "127.0.0.1:0".to_string();
+    let (proxy, _state) = spawn_proxy_server_with_state(proxy_cfg)
+        .await
+        .expect("proxy starts");
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "mock-cfg",
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "Custom config CLI check"}]
+        }))
+        .send()
+        .await
+        .expect("chat req");
+    assert_eq!(resp.status(), 200);
+    let trace_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id")
+        .to_string();
+    let _ = resp.bytes().await.expect("body");
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+
+    let bin = env!("CARGO_BIN_EXE_llmtap");
+    let cfg_arg = cfg_path.to_str().expect("utf8 cfg").to_string();
+
+    Command::new(bin)
+        .args(["traces", "list", "--config", &cfg_arg])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&trace_id));
+
+    Command::new(bin)
+        .args(["traces", "show", &trace_id, "--config", &cfg_arg])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&trace_id))
+        .stdout(predicate::str::contains("Custom config CLI check"));
+
+    Command::new(bin)
+        .args([
+            "traces", "export", &trace_id, "--format", "curl", "--config", &cfg_arg,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "http://127.0.0.1:9191/v1/chat/completions",
+        ));
+
+    Command::new(bin)
+        .args(["cache", "stats", "--config", &cfg_arg])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Cache entries:  1"));
+
+    Command::new(bin)
+        .args(["cache", "clear", "--config", &cfg_arg])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Cleared 1 cache entries"));
+
+    Command::new(bin)
+        .args(["traces", "list", "--config", "/nonexistent/path.toml"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("failed to read config"));
+}

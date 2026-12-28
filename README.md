@@ -184,14 +184,14 @@ llmtap bench \
   --out-md ./ab-report.md --out-json ./ab-results.json
 
 # 4. Inspect, export & replay saved traces
-llmtap traces list [--limit 25] [--model <name>] [--tools-only] [--json] [--db-path <path>]
-llmtap traces show <trace-id> [--db-path <path>]
-llmtap traces export <trace-id> --format curl|json|md [--db-path <path>]
+llmtap traces list [--limit 25] [--model <name>] [--tools-only] [--json] [--config <path>] [--db-path <path>]
+llmtap traces show <trace-id> [--config <path>] [--db-path <path>]
+llmtap traces export <trace-id> --format curl|json|md [--config <path>] [--db-path <path>]
 llmtap replay <trace-id> [--backend <name>] [--model <name>] [--config <path>] [--db-path <path>]
 
 # 5. Manage local SQLite cache
-llmtap cache stats [--db-path <path>]
-llmtap cache clear [--older-than-days 7] [--db-path <path>]
+llmtap cache stats [--config <path>] [--db-path <path>]
+llmtap cache clear [--older-than-days 7] [--config <path>] [--db-path <path>]
 ```
 
 ## Live TUI Guide

@@ -1,11 +1,10 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
 use clap::Parser;
 use llmtap::cli::{CacheCommand, Cli, Commands, TracesCommand};
-use llmtap::config::{DEFAULT_BIND, DEFAULT_DB_PATH};
 use llmtap::{
     format_replay_report, format_trace_detail, format_trace_export, format_traces_table,
     install_terminal_panic_hook, restore_terminal, run_bench, run_mock_server, run_proxy_server,
@@ -149,12 +148,20 @@ async fn main() {
     }
 }
 
-fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
-    explicit.unwrap_or_else(|| {
-        Config::load(None)
-            .map(|c| c.cache.db_path)
-            .unwrap_or_else(|_| PathBuf::from(DEFAULT_DB_PATH))
-    })
+fn resolve_config_and_db_path(
+    config_path: Option<&Path>,
+    db_path: Option<PathBuf>,
+) -> Result<(Config, PathBuf)> {
+    let config = match config_path {
+        Some(path) => Config::load(Some(path))?,
+        None => match Config::load(None) {
+            Ok(cfg) => cfg,
+            Err(err) if db_path.is_none() => return Err(err),
+            Err(_) => Config::default(),
+        },
+    };
+    let resolved_db = db_path.unwrap_or_else(|| config.cache.db_path.clone());
+    Ok((config, resolved_db))
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -172,9 +179,10 @@ async fn run(cli: Cli) -> Result<()> {
                 model,
                 tools_only,
                 json,
+                config,
                 db_path,
             } => {
-                let path = resolve_db_path(db_path);
+                let (_cfg, path) = resolve_config_and_db_path(config.as_deref(), db_path)?;
                 let storage = Storage::open(&path).await?;
                 let traces = storage
                     .list_traces(TraceQuery {
@@ -190,8 +198,12 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Ok(())
             }
-            TracesCommand::Show { trace_id, db_path } => {
-                let path = resolve_db_path(db_path);
+            TracesCommand::Show {
+                trace_id,
+                config,
+                db_path,
+            } => {
+                let (_cfg, path) = resolve_config_and_db_path(config.as_deref(), db_path)?;
                 let storage = Storage::open(&path).await?;
                 let trace = storage.get_trace(&trace_id).await?.ok_or_else(|| {
                     LlmtapError::NotFound(format!("trace '{trace_id}' not found"))
@@ -202,18 +214,19 @@ async fn run(cli: Cli) -> Result<()> {
             TracesCommand::Export {
                 trace_id,
                 format,
+                config,
                 db_path,
             } => {
-                let path = resolve_db_path(db_path);
+                let (cfg, path) = resolve_config_and_db_path(config.as_deref(), db_path)?;
                 let storage = Storage::open(&path).await?;
                 let stored = storage.get_trace(&trace_id).await?.ok_or_else(|| {
                     LlmtapError::NotFound(format!("trace '{trace_id}' not found"))
                 })?;
-                let bind_addr = Config::load(None)
-                    .map(|c| c.server.bind)
-                    .unwrap_or_else(|_| DEFAULT_BIND.to_string());
                 let completed = CompletedTrace::from(stored);
-                print!("{}", format_trace_export(&completed, &bind_addr, format));
+                print!(
+                    "{}",
+                    format_trace_export(&completed, &cfg.server.bind, format)
+                );
                 Ok(())
             }
         },
@@ -235,8 +248,8 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Cache(cache_args) => match cache_args.command {
-            CacheCommand::Stats { db_path } => {
-                let path = resolve_db_path(db_path);
+            CacheCommand::Stats { config, db_path } => {
+                let (_cfg, path) = resolve_config_and_db_path(config.as_deref(), db_path)?;
                 let storage = Storage::open(&path).await?;
                 let stats = storage.cache_stats().await?;
                 println!("Database:       {}", path.display());
@@ -252,9 +265,10 @@ async fn run(cli: Cli) -> Result<()> {
             }
             CacheCommand::Clear {
                 older_than_days,
+                config,
                 db_path,
             } => {
-                let path = resolve_db_path(db_path);
+                let (_cfg, path) = resolve_config_and_db_path(config.as_deref(), db_path)?;
                 let storage = Storage::open(&path).await?;
                 let deleted = storage.cache_clear(older_than_days).await?;
                 match older_than_days {
