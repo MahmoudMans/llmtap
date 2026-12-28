@@ -13,9 +13,9 @@ use bytes::Bytes;
 use futures_util::stream;
 use llmtap::config::ServerConfig;
 use llmtap::{
-    spawn_mock_server, spawn_proxy_server_with_state, BackendConfig, CacheConfig, CacheMode,
-    Config, HealthStatus, MockServerConfig, RouteConfig, RouteTarget, Storage, StoredTrace,
-    TraceQuery,
+    format_trace_detail, format_traces_table, spawn_mock_server, spawn_proxy_server_with_state,
+    AssembledToolCall, BackendConfig, CacheConfig, CacheMode, Config, HealthStatus,
+    MockServerConfig, RouteConfig, RouteTarget, Storage, StoredTrace, TraceQuery,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1021,4 +1021,494 @@ async fn mid_stream_drop_never_splices_while_pre_byte_500_502_503_504_and_reset_
 
     let _ = fb_tx.send(());
     let _ = fb_handle.await;
+}
+
+#[tokio::test]
+async fn malformed_inputs_invalid_json_missing_model_empty_messages_huge_prompt_502_html_and_tools()
+{
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-fast".to_string(),
+        ttft_ms: 0,
+        tok_per_sec: 2000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    // Raw backend returning non-JSON 502 HTML page.
+    let html502_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind 502 html");
+    let html502_addr = html502_listener.local_addr().expect("502 addr");
+    let html_502_body =
+        "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1><p>nginx/1.25</p></body></html>";
+    let html502_app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/v1/chat/completions",
+            post(move || async move {
+                Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .body(Body::from(html_502_body))
+                    .expect("html 502 response")
+            }),
+        );
+    let (h_tx, h_rx) = oneshot::channel::<()>();
+    let h_handle = tokio::spawn(async move {
+        let _ = axum::serve(html502_listener, html502_app)
+            .with_graceful_shutdown(async move {
+                let _ = h_rx.await;
+            })
+            .await;
+    });
+
+    // Backend emitting truncated/invalid tool_calls JSON + duplicate tool indices.
+    let bad_tool_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind bad tool");
+    let bad_tool_addr = bad_tool_listener.local_addr().expect("bad tool addr");
+    let bad_tool_app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                let frames = vec![
+                    // Tool call 1 at index 0 with INVALID / TRUNCATED JSON arguments.
+                    json!({
+                        "id": "tc-bad",
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+                            "index": 0,
+                            "id": "call_trunc",
+                            "type": "function",
+                            "function": {"name": "search_docs", "arguments": "{\"query\": \"rust"}
+                        }]}}]
+                    }),
+                    json!({
+                        "id": "tc-bad",
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+                            "index": 0,
+                            "function": {"arguments": "\", \"limit\": "}
+                        }]}}]
+                    }),
+                    // Tool call 2 reusing DUPLICATE index 0 with new id and valid JSON arguments.
+                    json!({
+                        "id": "tc-bad",
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+                            "index": 0,
+                            "id": "call_good_1",
+                            "type": "function",
+                            "function": {"name": "get_time", "arguments": "{\"tz\":"}
+                        }]}}]
+                    }),
+                    json!({
+                        "id": "tc-bad",
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+                            "index": 0,
+                            "function": {"arguments": "\"UTC\"}"}
+                        }]}}]
+                    }),
+                    // Tool call 3 reusing DUPLICATE index 0 WITHOUT id and with valid JSON arguments.
+                    json!({
+                        "id": "tc-bad",
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+                            "index": 0,
+                            "type": "function",
+                            "function": {"name": "ping_host", "arguments": "{\"count\": 3}"}
+                        }]}}]
+                    }),
+                ];
+                let mut chunks: Vec<std::result::Result<Bytes, std::io::Error>> = frames
+                    .into_iter()
+                    .map(|f| Ok(Bytes::from(format!("data: {f}\n\n"))))
+                    .collect();
+                chunks.push(Ok(Bytes::from_static(b"data: [DONE]\n\n")));
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .body(Body::from_stream(stream::iter(chunks)))
+                    .expect("bad tool sse")
+            }),
+        );
+    let (bt_tx, bt_rx) = oneshot::channel::<()>();
+    let bt_handle = tokio::spawn(async move {
+        let _ = axum::serve(bad_tool_listener, bad_tool_app)
+            .with_graceful_shutdown(async move {
+                let _ = bt_rx.await;
+            })
+            .await;
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = make_config(
+        vec![
+            BackendConfig {
+                name: "mock".to_string(),
+                base_url: mock.base_url(),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+            BackendConfig {
+                name: "html502".to_string(),
+                base_url: format!("http://{html502_addr}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+            BackendConfig {
+                name: "badtool".to_string(),
+                base_url: format!("http://{bad_tool_addr}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+        ],
+        vec![
+            RouteConfig {
+                alias: "auto".to_string(),
+                primary: None,
+                fallback: Vec::new(),
+                max_prompt_chars: Some(1000),
+                short_target: Some(RouteTarget {
+                    backend: "mock".to_string(),
+                    model: "small-m".to_string(),
+                }),
+                long_target: Some(RouteTarget {
+                    backend: "mock".to_string(),
+                    model: "large-m".to_string(),
+                }),
+            },
+            RouteConfig {
+                alias: "broken-502".to_string(),
+                primary: Some(RouteTarget {
+                    backend: "html502".to_string(),
+                    model: "err-m".to_string(),
+                }),
+                fallback: Vec::new(),
+                max_prompt_chars: None,
+                short_target: None,
+                long_target: None,
+            },
+            RouteConfig {
+                alias: "bad-tools".to_string(),
+                primary: Some(RouteTarget {
+                    backend: "badtool".to_string(),
+                    model: "tool-m".to_string(),
+                }),
+                fallback: Vec::new(),
+                max_prompt_chars: None,
+                short_target: None,
+                long_target: None,
+            },
+        ],
+        dir.path().join("malformed.db"),
+        CacheMode::Deterministic,
+        64,
+        3600,
+    );
+
+    let (proxy, state) = spawn_proxy_server_with_state(cfg)
+        .await
+        .expect("proxy starts");
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", proxy.base_url());
+
+    // 1. Invalid JSON bodies, empty body, non-object JSON, invalid UTF-8 bytes -> HTTP 400 JSON.
+    for raw in [
+        b"{not valid json".as_slice(),
+        b"".as_slice(),
+        b"[1, 2, 3]".as_slice(),
+        b"\"just a string\"".as_slice(),
+        b"\xFF\xFE\x00\x01".as_slice(),
+    ] {
+        let resp = client
+            .post(&url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(raw.to_vec())
+            .send()
+            .await
+            .expect("invalid json request");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value = resp.json().await.expect("error must be valid json");
+        assert_eq!(body["error"]["code"], "bad_request");
+    }
+
+    // 2. Non-string `model` must return HTTP 400 bad_request instead of silently succeeding.
+    for bad_model in [json!(12345), json!(true), json!(["a"]), json!({"id": "x"})] {
+        let resp = client
+            .post(&url)
+            .json(&json!({"model": bad_model, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .expect("non-string model");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "non-string model={bad_model} must be rejected with HTTP 400"
+        );
+        let body: Value = resp.json().await.expect("error json");
+        assert_eq!(body["error"]["code"], "bad_request");
+    }
+
+    // 3. Missing `model`, null `model`, and blank `model` resolve cleanly to `"default"`.
+    for body_req in [
+        json!({"messages": [{"role": "user", "content": "missing model"}]}),
+        json!({"model": Value::Null, "messages": [{"role": "user", "content": "null model"}]}),
+        json!({"model": "", "messages": [{"role": "user", "content": "empty model"}]}),
+        json!({"model": "   ", "messages": [{"role": "user", "content": "blank model"}]}),
+    ] {
+        let resp = client
+            .post(&url)
+            .json(&body_req)
+            .send()
+            .await
+            .expect("missing/empty model req");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-llmtap-model")
+                .and_then(|v| v.to_str().ok()),
+            Some("default"),
+            "missing/empty model must normalize to 'default', request={body_req}"
+        );
+        let tid = resp
+            .headers()
+            .get("x-llmtap-trace-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("tid")
+            .to_string();
+        let _: Value = resp.json().await.expect("valid json");
+        let stored = state
+            .storage()
+            .get_trace(&tid)
+            .await
+            .expect("db")
+            .expect("stored");
+        assert_eq!(stored.model, "default");
+    }
+
+    // 4. Empty `messages` array (streaming + non-streaming).
+    for is_stream in [false, true] {
+        let resp = client
+            .post(&url)
+            .json(&json!({
+                "model": "mock-fast",
+                "stream": is_stream,
+                "messages": []
+            }))
+            .send()
+            .await
+            .expect("empty messages req");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let tid = resp
+            .headers()
+            .get("x-llmtap-trace-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("tid")
+            .to_string();
+        let text = resp.text().await.expect("body");
+        assert!(!text.is_empty());
+        let stored = state
+            .storage()
+            .get_trace(&tid)
+            .await
+            .expect("db")
+            .expect("stored");
+        assert_eq!(stored.prompt_tokens, 0);
+        let _ = format_trace_detail(&stored);
+    }
+
+    // 5. Huge prompt (> 100 KB, ~150 KB with multibyte UTF-8 characters): routes to `long_target`,
+    // caches deterministically, persists to SQLite, and formats without panicking.
+    let huge_chunk = "Hello مرحبا 日本語 🚀 ";
+    let huge_prompt = huge_chunk.repeat(6000);
+    assert!(huge_prompt.len() > 120_000);
+    let huge_req = json!({
+        "model": "auto",
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": huge_prompt}]
+    });
+    let r_huge_1 = client
+        .post(&url)
+        .json(&huge_req)
+        .send()
+        .await
+        .expect("huge prompt miss");
+    assert_eq!(r_huge_1.status(), StatusCode::OK);
+    assert_eq!(
+        r_huge_1
+            .headers()
+            .get("x-llmtap-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("large-m")
+    );
+    assert_eq!(
+        r_huge_1
+            .headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let huge_tid = r_huge_1
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("tid")
+        .to_string();
+    let huge_body_1 = r_huge_1.text().await.expect("huge body 1");
+
+    let r_huge_2 = client
+        .post(&url)
+        .json(&huge_req)
+        .send()
+        .await
+        .expect("huge prompt hit");
+    assert_eq!(r_huge_2.status(), StatusCode::OK);
+    assert_eq!(
+        r_huge_2
+            .headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    assert_eq!(r_huge_2.text().await.expect("huge body 2"), huge_body_1);
+    let huge_trace = state
+        .storage()
+        .get_trace(&huge_tid)
+        .await
+        .expect("db")
+        .expect("stored");
+    assert!(huge_trace.prompt_tokens > 25_000);
+    let _ = format_trace_detail(&huge_trace);
+
+    // 6. Upstream returning non-JSON 502 HTML error pages (both non-streaming & streaming).
+    for is_stream in [false, true] {
+        let resp = client
+            .post(&url)
+            .json(&json!({
+                "model": "broken-502",
+                "stream": is_stream,
+                "temperature": 0.0,
+                "messages": [{"role": "user", "content": format!("trigger-502-html-{is_stream}")}]
+            }))
+            .send()
+            .await
+            .expect("502 html req");
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert!(resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/html")));
+        assert!(resp.headers().get("x-llmtap-ttft-ms").is_none());
+        let tid = resp
+            .headers()
+            .get("x-llmtap-trace-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("tid")
+            .to_string();
+        let body = resp.text().await.expect("html body");
+        assert_eq!(body, html_502_body);
+
+        let stored = state
+            .storage()
+            .get_trace(&tid)
+            .await
+            .expect("db")
+            .expect("502 trace stored");
+        assert_eq!(stored.status_code, 502);
+        assert_eq!(stored.response_json.as_deref(), Some(html_502_body));
+        assert!(stored
+            .error_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("502")));
+        let detail = format_trace_detail(&stored);
+        assert!(detail.contains("502 Bad Gateway"));
+    }
+
+    // 7. Invalid/truncated JSON inside delta.tool_calls.function.arguments + duplicate tool indices.
+    let resp_tc = client
+        .post(&url)
+        .json(&json!({
+            "model": "bad-tools",
+            "stream": true,
+            "messages": [{"role": "user", "content": "emit bad and duplicate tool calls"}]
+        }))
+        .send()
+        .await
+        .expect("bad tool req");
+    assert_eq!(resp_tc.status(), StatusCode::OK);
+    let tc_tid = resp_tc
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("tid")
+        .to_string();
+    let tc_raw = resp_tc.text().await.expect("tc body");
+    assert!(tc_raw.contains("data: [DONE]"));
+
+    let stored_tc = state
+        .storage()
+        .get_trace(&tc_tid)
+        .await
+        .expect("db")
+        .expect("tc stored");
+    assert!(stored_tc.has_tool_calls);
+    let parsed_calls: Vec<AssembledToolCall> = serde_json::from_str(
+        stored_tc
+            .tool_calls_json
+            .as_deref()
+            .expect("tool_calls_json"),
+    )
+    .expect("valid tool_calls_json");
+    assert_eq!(
+        parsed_calls.len(),
+        3,
+        "all 3 duplicate-index tool calls must be preserved: {parsed_calls:?}"
+    );
+    assert_eq!(parsed_calls[0].id, "call_trunc");
+    assert_eq!(parsed_calls[0].function.name, "search_docs");
+    assert!(!parsed_calls[0].arguments_valid_json);
+    assert_eq!(parsed_calls[0].function.parsed_arguments, None);
+    assert_eq!(
+        parsed_calls[0].function.arguments,
+        "{\"query\": \"rust\", \"limit\": "
+    );
+
+    assert_eq!(parsed_calls[1].id, "call_good_1");
+    assert_eq!(parsed_calls[1].function.name, "get_time");
+    assert!(parsed_calls[1].arguments_valid_json);
+    assert_eq!(
+        parsed_calls[1].function.parsed_arguments,
+        Some(json!({"tz": "UTC"}))
+    );
+
+    assert_eq!(parsed_calls[2].function.name, "ping_host");
+    assert!(parsed_calls[2].arguments_valid_json);
+    assert_eq!(
+        parsed_calls[2].function.parsed_arguments,
+        Some(json!({"count": 3}))
+    );
+
+    let tc_detail = format_trace_detail(&stored_tc);
+    assert!(tc_detail.contains("[INVALID JSON]"));
+    assert!(tc_detail.contains("[valid JSON]"));
+    let all_traces = state
+        .storage()
+        .list_traces(TraceQuery {
+            limit: 50,
+            model: None,
+            tools_only: false,
+        })
+        .await
+        .expect("list");
+    let _ = format_traces_table(&all_traces);
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+    let _ = h_tx.send(());
+    let _ = h_handle.await;
+    let _ = bt_tx.send(());
+    let _ = bt_handle.await;
 }

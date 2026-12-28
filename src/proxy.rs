@@ -1227,10 +1227,22 @@ async fn forward_endpoint(
             "request body must be a JSON object".to_string(),
         ));
     }
-    let requested_model = payload
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let requested_model = match payload.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return Err(LlmtapError::BadRequest(
+                "'model' field must be a string".to_string(),
+            ));
+        }
+    };
     let prompt_chars = compute_prompt_chars(&payload);
     let prompt_bytes = compute_prompt_bytes(&payload);
     let wants_stream = allow_stream

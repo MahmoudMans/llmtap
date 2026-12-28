@@ -388,7 +388,8 @@ impl SmartRouter {
         requested_model: Option<&str>,
         prompt_chars: usize,
     ) -> Result<Vec<ResolvedCandidate>> {
-        if let Some(model_name) = requested_model {
+        let normalized_model = requested_model.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(model_name) = normalized_model {
             if let Some(route) = self.routes.iter().find(|r| r.alias == model_name) {
                 let first_target = if let (Some(max_chars), Some(short_t), Some(long_t)) = (
                     route.max_prompt_chars,
@@ -423,7 +424,7 @@ impl SmartRouter {
             .backends
             .first()
             .ok_or_else(|| LlmtapError::NoHealthyBackends("no backends configured".to_string()))?;
-        let model = requested_model.unwrap_or("default").to_string();
+        let model = normalized_model.unwrap_or("default").to_string();
         Ok(vec![ResolvedCandidate {
             backend: default_backend.clone(),
             model,
@@ -606,6 +607,16 @@ mod tests {
         assert_eq!(passthrough[0].backend.name, "primary");
         assert_eq!(passthrough[0].model, "qwen2.5:custom");
         assert_eq!(passthrough[0].route_alias, None);
+
+        // Missing or blank model normalizes cleanly to "default".
+        for blank in [None, Some(""), Some("   ")] {
+            let resolved = router
+                .resolve_candidates(blank, 0)
+                .expect("blank model resolves to default");
+            assert_eq!(resolved.len(), 1);
+            assert_eq!(resolved[0].backend.name, "primary");
+            assert_eq!(resolved[0].model, "default");
+        }
     }
 
     #[test]
