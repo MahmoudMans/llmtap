@@ -766,6 +766,10 @@ impl ProxyState {
     }
 }
 
+async fn not_found_handler(uri: axum::http::Uri) -> LlmtapError {
+    LlmtapError::NotFound(format!("unknown endpoint: {}", uri.path()))
+}
+
 pub fn build_proxy_router(state: Arc<ProxyState>) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat_completions_handler))
@@ -773,6 +777,7 @@ pub fn build_proxy_router(state: Arc<ProxyState>) -> Router {
         .route("/v1/embeddings", post(embeddings_handler))
         .route("/v1/models", get(models_handler))
         .route("/healthz", get(healthz_handler))
+        .fallback(not_found_handler)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }

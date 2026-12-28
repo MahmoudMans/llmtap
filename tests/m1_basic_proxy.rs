@@ -638,3 +638,58 @@ fn cli_serve_non_tty_exits_cleanly_without_stdout_pollution_and_releases_port() 
         rebind.err()
     );
 }
+
+#[tokio::test]
+async fn unknown_routes_return_json_404_error() {
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-fast".to_string(),
+        ttft_ms: 0,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock server starts");
+
+    let proxy = spawn_proxy_server(build_test_config(mock.base_url(), CacheMode::Deterministic))
+        .await
+        .expect("proxy starts");
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/unknown", proxy.base_url());
+
+    for resp in [
+        client.get(&url).send().await.expect("GET /v1/unknown"),
+        client
+            .post(&url)
+            .json(&json!({"model": "fast"}))
+            .send()
+            .await
+            .expect("POST /v1/unknown"),
+    ] {
+        assert_eq!(resp.status(), 404);
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            content_type.contains("application/json"),
+            "expected application/json content-type, got {content_type:?}"
+        );
+        let body: Value = resp.json().await.expect("valid json 404 body");
+        assert_eq!(body["error"]["code"], "not_found");
+        assert_eq!(body["error"]["type"], "llmtap_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("/v1/unknown")),
+            "expected error.message to contain /v1/unknown, got {body}"
+        );
+    }
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+}
