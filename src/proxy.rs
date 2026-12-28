@@ -372,24 +372,42 @@ impl ProxyState {
             )));
         }
 
-        let backend = match target_backend.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(name) => self.find_backend(name).cloned().ok_or_else(|| {
-                LlmtapError::BadRequest(format!("unknown backend '{name}' for replay"))
-            })?,
-            None => self
-                .find_backend(&trace.backend)
-                .or_else(|| self.config.backends.first())
-                .cloned()
-                .ok_or_else(|| {
-                    LlmtapError::NoHealthyBackends("no backends configured for replay".to_string())
-                })?,
-        };
+        let requested_backend = target_backend.map(str::trim).filter(|s| !s.is_empty());
+        let requested_model = target_model.map(str::trim).filter(|s| !s.is_empty());
 
-        let resolved_model = target_model
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(trace.model.as_str())
-            .to_string();
+        let (backend, resolved_model) = match (requested_backend, requested_model) {
+            (Some(name), model_opt) => {
+                let b = self.find_backend(name).cloned().ok_or_else(|| {
+                    LlmtapError::BadRequest(format!("unknown backend '{name}' for replay"))
+                })?;
+                (b, model_opt.unwrap_or(trace.model.as_str()).to_string())
+            }
+            (None, Some(requested)) if self.config.routes.iter().any(|r| r.alias == requested) => {
+                let prompt_chars = compute_prompt_chars(&payload);
+                let candidates = self
+                    .router
+                    .resolve_candidates(Some(requested), prompt_chars)?;
+                let ordered = self.router.order_candidates_by_health(candidates);
+                let candidate = ordered.into_iter().next().ok_or_else(|| {
+                    LlmtapError::NoHealthyBackends(format!(
+                        "route alias '{requested}' resolved to no candidates for replay"
+                    ))
+                })?;
+                (candidate.backend, candidate.model)
+            }
+            (None, model_opt) => {
+                let b = self
+                    .find_backend(&trace.backend)
+                    .or_else(|| self.config.backends.first())
+                    .cloned()
+                    .ok_or_else(|| {
+                        LlmtapError::NoHealthyBackends(
+                            "no backends configured for replay".to_string(),
+                        )
+                    })?;
+                (b, model_opt.unwrap_or(trace.model.as_str()).to_string())
+            }
+        };
 
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("model".to_string(), Value::String(resolved_model.clone()));
@@ -1953,26 +1971,56 @@ async fn models_handler(State(state): State<Arc<ProxyState>>) -> impl IntoRespon
     }
 
     let probe_timeout = Duration::from_secs(2);
-    for backend in &state.config.backends {
-        if state.router.backend_status(&backend.name) == HealthStatus::Unhealthy {
-            continue;
-        }
-        let url = join_url(&backend.base_url, "/v1/models");
-        let Ok(resp) = state.client.get(&url).timeout(probe_timeout).send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(json_body) = resp.json::<Value>().await else {
-            continue;
-        };
-        if let Some(items) = json_body.get("data").and_then(Value::as_array) {
-            for item in items {
-                if let Some(id) = item.get("id").and_then(Value::as_str) {
-                    if seen.insert(id.to_string()) {
-                        models.push(item.clone());
+    let probe_futs = state.config.backends.iter().map(|backend| {
+        let client = state.client.clone();
+        let backend_name = backend.name.clone();
+        let base_url = backend.base_url.clone();
+        let is_unhealthy = state.router.backend_status(&backend.name) == HealthStatus::Unhealthy;
+        async move {
+            if is_unhealthy {
+                return Vec::new();
+            }
+            let models_url = join_url(&base_url, "/v1/models");
+            if let Ok(resp) = client.get(&models_url).timeout(probe_timeout).send().await {
+                if resp.status().is_success() {
+                    if let Ok(json_body) = resp.json::<Value>().await {
+                        if let Some(items) = json_body.get("data").and_then(Value::as_array) {
+                            return items.clone();
+                        }
                     }
+                }
+            }
+            // Fallback for native Ollama servers exposing `/api/tags` without `/v1/models`.
+            let tags_url = join_url(&base_url, "/api/tags");
+            if let Ok(resp) = client.get(&tags_url).timeout(probe_timeout).send().await {
+                if resp.status().is_success() {
+                    if let Ok(json_body) = resp.json::<Value>().await {
+                        if let Some(items) = json_body.get("models").and_then(Value::as_array) {
+                            return items
+                                .iter()
+                                .filter_map(|m| m.get("name").and_then(Value::as_str))
+                                .map(|name| {
+                                    json!({
+                                        "id": name,
+                                        "object": "model",
+                                        "created": created,
+                                        "owned_by": backend_name
+                                    })
+                                })
+                                .collect();
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        }
+    });
+
+    for items in futures_util::future::join_all(probe_futs).await {
+        for item in items {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                if seen.insert(id.to_string()) {
+                    models.push(item);
                 }
             }
         }

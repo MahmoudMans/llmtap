@@ -1327,3 +1327,129 @@ async fn non_streaming_mid_body_failure_records_failed_trace_and_marks_unhealthy
     proxy.shutdown().await.expect("proxy shutdown");
     let _ = tcp_task.await;
 }
+
+#[tokio::test]
+async fn models_endpoint_probes_concurrently_and_supports_ollama_api_tags_fallback() {
+    use std::time::Instant;
+
+    let openai_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind openai");
+    let openai_addr = openai_listener.local_addr().expect("openai addr");
+    let openai_app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/v1/models",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Json(json!({
+                    "object": "list",
+                    "data": [{
+                        "id": "model-openai",
+                        "object": "model",
+                        "created": 1,
+                        "owned_by": "openai"
+                    }]
+                }))
+            }),
+        );
+    let (o_tx, o_rx) = oneshot::channel::<()>();
+    let o_handle = tokio::spawn(async move {
+        let _ = axum::serve(openai_listener, openai_app)
+            .with_graceful_shutdown(async move {
+                let _ = o_rx.await;
+            })
+            .await;
+    });
+
+    let ollama_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ollama");
+    let ollama_addr = ollama_listener.local_addr().expect("ollama addr");
+    let ollama_app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/v1/models", get(|| async { StatusCode::NOT_FOUND }))
+        .route(
+            "/api/tags",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Json(json!({
+                    "models": [
+                        {"name": "ollama-qwen:7b"},
+                        {"name": "model-openai"}
+                    ]
+                }))
+            }),
+        );
+    let (ol_tx, ol_rx) = oneshot::channel::<()>();
+    let ol_handle = tokio::spawn(async move {
+        let _ = axum::serve(ollama_listener, ollama_app)
+            .with_graceful_shutdown(async move {
+                let _ = ol_rx.await;
+            })
+            .await;
+    });
+
+    let cfg = base_config(
+        vec![
+            BackendConfig {
+                name: "openai".to_string(),
+                base_url: format!("http://{openai_addr}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+            BackendConfig {
+                name: "ollama".to_string(),
+                base_url: format!("http://{ollama_addr}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+        ],
+        vec![RouteConfig {
+            alias: "fast".to_string(),
+            primary: Some(RouteTarget {
+                backend: "openai".to_string(),
+                model: "model-openai".to_string(),
+            }),
+            fallback: Vec::new(),
+            max_prompt_chars: None,
+            short_target: None,
+            long_target: None,
+        }],
+    );
+
+    let (proxy, _state) = spawn_proxy_server_with_state(cfg)
+        .await
+        .expect("proxy starts");
+
+    let start = Instant::now();
+    let resp = reqwest::Client::new()
+        .get(format!("{}/v1/models", proxy.base_url()))
+        .send()
+        .await
+        .expect("models response");
+    let elapsed = start.elapsed();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.expect("models json");
+
+    let items = body["data"].as_array().expect("models data array");
+    let ids: Vec<&str> = items.iter().filter_map(|m| m["id"].as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["fast", "model-openai", "ollama-qwen:7b"],
+        "expected deterministic deduplicated order: alias, openai, ollama"
+    );
+    let ollama_entry = items
+        .iter()
+        .find(|m| m["id"] == "ollama-qwen:7b")
+        .expect("ollama model entry");
+    assert_eq!(ollama_entry["object"], "model");
+    assert_eq!(ollama_entry["owned_by"], "ollama");
+    assert!(ollama_entry["created"].is_u64());
+    assert!(
+        elapsed < Duration::from_millis(420),
+        "expected concurrent probing (<420ms for two 250ms backends), got {elapsed:?}"
+    );
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    let _ = o_tx.send(());
+    let _ = o_handle.await;
+    let _ = ol_tx.send(());
+    let _ = ol_handle.await;
+}

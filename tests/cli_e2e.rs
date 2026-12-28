@@ -524,3 +524,126 @@ async fn cli_cache_stats_clear_help_and_loopback_allow_lan() {
         "expected serve --allow-lan to start listening on 0.0.0.0:0"
     );
 }
+
+#[tokio::test]
+async fn cli_replay_resolves_configured_route_alias() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("cli_replay_alias.db");
+    let cfg_path = dir.path().join("llmtap.toml");
+
+    let slow = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-slow".to_string(),
+        ttft_ms: 0,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("slow mock starts");
+    let fast = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-fast".to_string(),
+        ttft_ms: 0,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("fast mock starts");
+
+    let config_toml = format!(
+        r#"[server]
+bind = "127.0.0.1:0"
+
+[cache]
+mode = "deterministic"
+db_path = "{}"
+
+[[backends]]
+name = "slow"
+base_url = "{}"
+health_path = "/health"
+timeout_ms = 10000
+
+[[backends]]
+name = "fast"
+base_url = "{}"
+health_path = "/health"
+timeout_ms = 10000
+
+[[routes]]
+alias = "fast_alias"
+primary = {{ backend = "fast", model = "mock-fast" }}
+"#,
+        db_path.display(),
+        slow.base_url(),
+        fast.base_url()
+    );
+    std::fs::write(&cfg_path, &config_toml).expect("write config");
+
+    let cfg = Config::from_toml_str(&config_toml).expect("config parses");
+    let (proxy, _state) = spawn_proxy_server_with_state(cfg)
+        .await
+        .expect("proxy starts");
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "mock-slow",
+            "messages": [{"role": "user", "content": "Replay via alias"}]
+        }))
+        .send()
+        .await
+        .expect("initial req");
+    let orig_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("orig trace id")
+        .to_string();
+    let _ = resp.bytes().await.expect("orig body");
+    proxy.shutdown().await.expect("proxy shutdown");
+
+    let bin = env!("CARGO_BIN_EXE_llmtap");
+    let cfg_arg = cfg_path.to_str().expect("utf8 cfg").to_string();
+    let db_arg = db_path.to_str().expect("utf8 db").to_string();
+    let orig_clone = orig_id.clone();
+
+    tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "replay",
+                &orig_clone,
+                "--model",
+                "fast_alias",
+                "--config",
+                &cfg_arg,
+                "--db-path",
+                &db_arg,
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("fast / mock-fast"));
+    })
+    .await
+    .expect("replay task joins");
+
+    let storage = Storage::open(&db_path).await.expect("open db");
+    let traces = storage
+        .list_traces(TraceQuery {
+            limit: 10,
+            model: None,
+            tools_only: false,
+        })
+        .await
+        .expect("list traces");
+    assert_eq!(traces.len(), 2);
+    assert!(traces
+        .iter()
+        .any(|t| t.id != orig_id && t.backend == "fast" && t.model == "mock-fast"));
+
+    slow.shutdown().await.expect("slow shutdown");
+    fast.shutdown().await.expect("fast shutdown");
+}
