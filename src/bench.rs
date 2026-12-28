@@ -19,6 +19,7 @@ use crate::storage::HEADER_CACHE_BYPASS;
 
 const BENCH_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const BENCH_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+const BENCH_POST_DONE_EOF_GRACE: Duration = Duration::from_millis(250);
 
 /// Single benchmark case loaded from a JSONL prompt suite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -479,7 +480,12 @@ async fn run_single_iteration(
     } else {
         let mut collector = SseCollector::new(req_start, prompt_bytes);
         loop {
-            match tokio::time::timeout(BENCH_CHUNK_TIMEOUT, resp.chunk()).await {
+            let wait = if collector.is_done() {
+                BENCH_POST_DONE_EOF_GRACE
+            } else {
+                BENCH_CHUNK_TIMEOUT
+            };
+            match tokio::time::timeout(wait, resp.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
                     if !chunk.is_empty() {
                         collector.push_chunk(&chunk);
@@ -495,6 +501,9 @@ async fn run_single_iteration(
                     );
                 }
                 Err(_) => {
+                    if collector.is_done() {
+                        break;
+                    }
                     return failed_run(
                         run_index,
                         req_start.elapsed().as_secs_f64() * 1000.0,
@@ -815,6 +824,13 @@ fn escape_md_cell(raw: &str) -> String {
         .replace('\n', "<br>")
 }
 
+fn escape_md_code(raw: &str) -> String {
+    raw.replace('\r', "")
+        .replace('\n', " ")
+        .replace('|', "\\|")
+        .replace('`', "\\`")
+}
+
 /// Formats a crisp aligned terminal summary table across all benchmark targets.
 pub fn format_terminal_summary(report: &BenchReport) -> String {
     let mut out = String::new();
@@ -913,7 +929,7 @@ pub fn render_markdown_report(report: &BenchReport) -> String {
             md,
             "| {} | `{}` | {} | {} | {} | {} | {:.1} / {:.1} | {} | {} | {}/{} |",
             escape_md_cell(&t.name),
-            t.model.replace('`', "\\`"),
+            escape_md_code(&t.model),
             fmt_opt_ms(t.median_ttft_ms),
             fmt_opt_ms(t.p95_ttft_ms),
             fmt_opt_tps(t.median_tok_per_sec),
@@ -956,7 +972,7 @@ pub fn render_markdown_report(report: &BenchReport) -> String {
                 md,
                 "| {} | `{}` | {} | {} | {} | {} | {} | {} |",
                 escape_md_cell(&res.target_name),
-                res.model.replace('`', "\\`"),
+                escape_md_code(&res.model),
                 fmt_opt_ms(res.median_ttft_ms),
                 fmt_opt_ms(res.p95_ttft_ms),
                 fmt_opt_tps(res.median_tok_per_sec),
@@ -971,7 +987,13 @@ pub fn render_markdown_report(report: &BenchReport) -> String {
         let headers: Vec<String> = prompt
             .results
             .iter()
-            .map(|r| format!("{} (`{}`)", escape_md_cell(&r.target_name), r.model))
+            .map(|r| {
+                format!(
+                    "{} (`{}`)",
+                    escape_md_cell(&r.target_name),
+                    escape_md_code(&r.model)
+                )
+            })
             .collect();
         let sep: Vec<&str> = prompt.results.iter().map(|_| "---").collect();
         let outputs: Vec<String> = prompt
@@ -1308,5 +1330,72 @@ mod tests {
         assert!(md.contains("## Side-by-Side Prompt Outputs"));
         assert!(md.contains("line1 \\| col2<br>line2"));
         assert!(md.contains("slow output"));
+    }
+
+    #[test]
+    fn renders_markdown_escaping_pipe_and_backtick_in_model_names() {
+        let mut report = BenchReport {
+            generated_at: "2026-12-28T00:00:00Z".to_string(),
+            prompts_source: "examples/prompts.jsonl".to_string(),
+            warmup: 0,
+            runs_per_prompt: 1,
+            targets: vec![TargetSummary {
+                name: "a".to_string(),
+                base_url: "http://127.0.0.1:11435".to_string(),
+                model: "org|a`b".to_string(),
+                total_runs: 1,
+                successful_runs: 1,
+                failed_runs: 0,
+                median_ttft_ms: Some(10.0),
+                p95_ttft_ms: Some(10.0),
+                median_tok_per_sec: Some(50.0),
+                median_total_ms: Some(20.0),
+                avg_completion_chars: 5.0,
+                avg_completion_tokens: 2.0,
+                json_checks_passed: 0,
+                json_checks_total: 0,
+                json_pass_rate: None,
+                tool_checks_passed: 0,
+                tool_checks_total: 0,
+                tool_pass_rate: None,
+            }],
+            prompts: vec![PromptComparison {
+                prompt_id: "p1".to_string(),
+                prompt_preview: "hi".to_string(),
+                expect_json: false,
+                expect_tool: None,
+                results: vec![PromptTargetResult {
+                    target_name: "a".to_string(),
+                    model: "org|a`b".to_string(),
+                    median_ttft_ms: Some(10.0),
+                    p95_ttft_ms: Some(10.0),
+                    median_tok_per_sec: Some(50.0),
+                    median_total_ms: Some(20.0),
+                    avg_completion_chars: 5.0,
+                    avg_completion_tokens: 2.0,
+                    json_pass_rate: None,
+                    tool_pass_rate: None,
+                    sample_output: "ok".to_string(),
+                    sample_tool_calls: Vec::new(),
+                    runs: Vec::new(),
+                }],
+            }],
+        };
+
+        let md = render_markdown_report(&report);
+        assert!(
+            !md.contains("`org|a`b`"),
+            "unescaped model name leaked into Markdown:\n{md}"
+        );
+        let occurrences = md.matches("`org\\|a\\`b`").count();
+        assert_eq!(
+            occurrences, 3,
+            "expected escaped model name in summary table, per-prompt table, and side-by-side header:\n{md}"
+        );
+
+        report.targets[0].model = "a\nb|c`d".to_string();
+        report.prompts[0].results[0].model = "a\nb|c`d".to_string();
+        let md_nl = render_markdown_report(&report);
+        assert_eq!(md_nl.matches("`a b\\|c\\`d`").count(), 3);
     }
 }

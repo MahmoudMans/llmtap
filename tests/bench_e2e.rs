@@ -255,3 +255,98 @@ fn bench_cli_rejects_invalid_target_specs_single_target_and_zero_runs() {
         .failure()
         .stderr(predicate::str::contains("--runs must be at least 1"));
 }
+
+#[tokio::test]
+async fn bench_handles_upstream_post_done_eof_hang_cleanly() {
+    use std::time::{Duration, Instant};
+
+    use axum::body::Body;
+    use axum::http::{header, StatusCode};
+    use axum::response::Response;
+    use axum::routing::post;
+    use axum::Router;
+    use bytes::Bytes;
+    use futures_util::{stream, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let normal = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "normal-model".to_string(),
+        ttft_ms: 10,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("normal mock starts");
+
+    let hang_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hang");
+    let hang_addr = hang_listener.local_addr().expect("hang addr");
+    let hang_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let initial = stream::iter(vec![
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                    b"data: {\"id\":\"hang-1\",\"model\":\"hang-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done-payload\"}}]}\n\n",
+                )),
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: [DONE]\n\n")),
+            ]);
+            let trailing = stream::once(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok::<Bytes, std::io::Error>(Bytes::new())
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .body(Body::from_stream(initial.chain(trailing)))
+                .expect("sse response")
+        }),
+    );
+    let (h_tx, h_rx) = oneshot::channel::<()>();
+    let h_handle = tokio::spawn(async move {
+        let _ = axum::serve(hang_listener, hang_app)
+            .with_graceful_shutdown(async move {
+                let _ = h_rx.await;
+            })
+            .await;
+    });
+
+    let prompts = parse_prompts_jsonl(r#"{"id":"p1","prompt":"hello"}"#).expect("prompt parses");
+    let targets = vec![
+        BenchTarget {
+            name: "normal".to_string(),
+            base_url: normal.base_url(),
+            model: "normal-model".to_string(),
+        },
+        BenchTarget {
+            name: "hanging".to_string(),
+            base_url: format!("http://{hang_addr}"),
+            model: "hang-model".to_string(),
+        },
+    ];
+
+    let start = Instant::now();
+    let report = tokio::time::timeout(
+        Duration::from_secs(4),
+        execute_benchmark(&prompts, &targets, 0, 1, "inline".to_string()),
+    )
+    .await
+    .expect("benchmark must finish promptly even when upstream hangs after [DONE]")
+    .expect("benchmark succeeds");
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expected post-[DONE] grace to finish in <2s, took {elapsed:?}"
+    );
+    assert_eq!(report.targets[0].failed_runs, 0);
+    assert_eq!(report.targets[1].failed_runs, 0);
+    assert!(report.targets[1].median_ttft_ms.is_some());
+    assert_eq!(report.prompts[0].results[1].sample_output, "done-payload");
+
+    normal.shutdown().await.expect("normal shutdown");
+    let _ = h_tx.send(());
+    let _ = h_handle.await;
+}

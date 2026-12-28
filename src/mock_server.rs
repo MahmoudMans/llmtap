@@ -107,7 +107,7 @@ impl MockState {
 
     fn token_delay(&self) -> Duration {
         let tps = self.config.tok_per_sec.max(1);
-        Duration::from_millis((1000 / tps).max(1))
+        Duration::from_secs_f64(1.0 / tps as f64).max(Duration::from_millis(1))
     }
 }
 
@@ -268,11 +268,15 @@ async fn completions_handler(
         .and_then(Value::as_str)
         .unwrap_or(&state.config.model)
         .to_string();
-    let prompt = req
-        .get("prompt")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let prompt = match req.get("prompt") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    };
     let is_stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = req
         .pointer("/stream_options/include_usage")
@@ -392,8 +396,19 @@ async fn chat_completions_handler(
     );
 
     if emit_tool {
-        let first_tool = tools.and_then(|arr| arr.first());
-        let (tool_name, tool_args) = build_mock_tool_call(first_tool, &prompt_text);
+        let lower_prompt = prompt_text.to_lowercase();
+        let selected_tool = tools.and_then(|arr| {
+            arr.iter()
+                .find(|t| {
+                    t.pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| {
+                            !name.is_empty() && lower_prompt.contains(&name.to_lowercase())
+                        })
+                })
+                .or_else(|| arr.first())
+        });
+        let (tool_name, tool_args) = build_mock_tool_call(selected_tool, &prompt_text);
         let call_id = format!("call_mock_{}", state.request_count.load(Ordering::SeqCst));
         let completion_tokens = estimate_tokens(&tool_args).max(1);
 
@@ -861,6 +876,82 @@ mod tests {
 
         let second = client.post(&url).json(&body).send().await.expect("second");
         assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        server.shutdown().await.expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn mock_server_selects_matching_tool_and_handles_array_completions_prompt() {
+        let server = spawn_mock_server(MockServerConfig {
+            bind: "127.0.0.1:0".to_string(),
+            model: "mock-multi".to_string(),
+            ttft_ms: 0,
+            tok_per_sec: 1000,
+            fail_every: 0,
+            emit_tool_call: true,
+            allow_lan: false,
+        })
+        .await
+        .expect("mock server starts");
+        let client = reqwest::Client::new();
+
+        // Multi-tool request where prompt names the second tool (`get_weather`).
+        let chat: Value = client
+            .post(format!("{}/v1/chat/completions", server.base_url()))
+            .json(&json!({
+                "model": "mock-multi",
+                "messages": [{"role": "user", "content": "Call get_weather for Tunis."}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "calculate",
+                            "parameters": {
+                                "type": "object",
+                                "properties": { "expression": { "type": "string" } }
+                            }
+                        }
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "parameters": {
+                                "type": "object",
+                                "properties": { "city": { "type": "string" } }
+                            }
+                        }
+                    }
+                ]
+            }))
+            .send()
+            .await
+            .expect("chat response")
+            .json()
+            .await
+            .expect("chat json");
+        assert_eq!(
+            chat["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "get_weather"
+        );
+
+        // Legacy `/v1/completions` with array `prompt`.
+        let cmpl_resp = client
+            .post(format!("{}/v1/completions", server.base_url()))
+            .json(&json!({
+                "model": "mock-multi",
+                "prompt": ["Write a one-line ", "Rust sum of a Vec<i32>."]
+            }))
+            .send()
+            .await
+            .expect("completions response");
+        assert_eq!(cmpl_resp.status(), StatusCode::OK);
+        let cmpl: Value = cmpl_resp.json().await.expect("completions json");
+        let text = cmpl["choices"][0]["text"].as_str().expect("text");
+        assert!(
+            text.contains("iter().sum()"),
+            "expected array prompt to be joined, got: {text}"
+        );
 
         server.shutdown().await.expect("clean shutdown");
     }
