@@ -399,3 +399,53 @@ timeout_ms = 5000
     let _ = reader_thread.join();
     mock.shutdown().await.expect("mock shutdown");
 }
+
+#[test]
+fn cli_serve_non_tty_exits_cleanly_without_stdout_pollution_and_releases_port() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve free port");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("non_tty.db");
+
+    let bin = env!("CARGO_BIN_EXE_llmtap");
+    let output = StdCommand::new(bin)
+        .args([
+            "serve",
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+            "--db-path",
+            db_path.to_str().expect("utf8 db path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run llmtap serve without TTY");
+
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit when stdin/stdout is not a TTY"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "expected ZERO bytes on stdout (no stray ANSI escape codes), got {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--headless"),
+        "expected helpful --headless guidance on stderr, got: {stderr}"
+    );
+
+    // Ensure the TCP port is cleanly released immediately after exit.
+    let rebind = std::net::TcpListener::bind(format!("127.0.0.1:{port}"));
+    assert!(
+        rebind.is_ok(),
+        "expected TCP port {port} to be released after non-TTY exit: {:?}",
+        rebind.err()
+    );
+}

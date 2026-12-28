@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
-use std::io::Write;
+use std::fs::OpenOptions;
+use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,18 +40,33 @@ const STATUS_TOAST_TTL: Duration = Duration::from_secs(5);
 /// Maximum number of recent traces preloaded from SQLite when launching the TUI.
 const PRELOAD_TRACE_LIMIT: usize = 200;
 
-static TUI_TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Maximum prompt/response characters indexed per trace for live fuzzy search so multi-megabyte
+/// payloads never cause unbounded allocations or UI stalls.
+const MAX_SEARCH_INDEX_CHARS: usize = 16_384;
+
+/// Maximum number of unique tokens indexed per trace for subsequence fuzzy matching.
+const MAX_SEARCH_TOKENS: usize = 512;
+
+/// Maximum raw JSON payload size pretty-printed inline inside the Raw tab before truncating with
+/// a pointer to `[e] export -> JSON`.
+const MAX_RAW_TAB_DISPLAY_BYTES: usize = 256 * 1024;
+
+static TUI_RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TUI_ALT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
 /// Restores raw mode, alternate screen, and cursor visibility if the TUI terminal is active.
 ///
-/// Safe to invoke repeatedly from normal shutdown, error paths, or the panic hook.
+/// Safe to invoke repeatedly from normal shutdown, error paths, or the panic hook. Never emits
+/// ANSI escape codes unless alternate screen mode was actually entered.
 pub fn restore_terminal() {
-    if TUI_TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
-        let _ = crossterm::terminal::disable_raw_mode();
+    if TUI_ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
         let mut stdout = std::io::stdout();
         let _ = crossterm::execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
         let _ = stdout.flush();
+    }
+    if TUI_RAW_MODE_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = crossterm::terminal::disable_raw_mode();
     }
 }
 
@@ -65,13 +82,21 @@ pub fn install_terminal_panic_hook() {
     });
 }
 
+fn ensure_interactive_tty() -> Result<()> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(LlmtapError::Io(std::io::Error::other(
+            "TUI requires an interactive terminal on stdin and stdout (pass --headless for non-interactive mode)",
+        )));
+    }
+    Ok(())
+}
+
 struct TerminalGuard;
 
 impl TerminalGuard {
     fn enter() -> Result<Self> {
-        TUI_TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        ensure_interactive_tty()?;
         if let Err(err) = crossterm::terminal::enable_raw_mode() {
-            restore_terminal();
             return Err(LlmtapError::Io(std::io::Error::new(
                 err.kind(),
                 format!(
@@ -79,12 +104,15 @@ impl TerminalGuard {
                 ),
             )));
         }
+        TUI_RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+
         let mut stdout = std::io::stdout();
         if let Err(err) = crossterm::execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)
         {
             restore_terminal();
             return Err(LlmtapError::Io(err));
         }
+        TUI_ALT_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
         Ok(Self)
     }
 }
@@ -248,51 +276,61 @@ impl TraceEntry {
         }
 
         // Declared tool names from request JSON.
+        let mut priority_tokens = Vec::new();
+        priority_tokens.push(trace.model.to_lowercase());
+        priority_tokens.push(trace.backend.to_lowercase());
+        priority_tokens.push(display_route.to_lowercase());
+        if let Some(ref req_m) = requested_model {
+            priority_tokens.push(req_m.to_lowercase());
+        }
+
         if let Some(ref req_val) = parsed_req {
             for name in extract_declared_tool_names(req_val) {
-                search_parts.push(name.to_lowercase());
+                let lower = name.to_lowercase();
+                search_parts.push(lower.clone());
+                priority_tokens.push(lower);
             }
             let prompt_text = extract_prompt_text_for_search(req_val);
             if !prompt_text.is_empty() {
-                search_parts.push(prompt_text.to_lowercase());
+                let capped = take_chars(&prompt_text, MAX_SEARCH_INDEX_CHARS);
+                search_parts.push(capped.to_lowercase());
             }
         }
 
         // Emitted tool names.
         for tc in resolve_trace_tool_calls(&trace) {
             if !tc.function.name.is_empty() {
-                search_parts.push(tc.function.name.to_lowercase());
+                let lower = tc.function.name.to_lowercase();
+                search_parts.push(lower.clone());
+                priority_tokens.push(lower);
             }
         }
 
         if !trace.assembled_text.is_empty() {
-            search_parts.push(trace.assembled_text.to_lowercase());
+            let capped = take_chars(&trace.assembled_text, MAX_SEARCH_INDEX_CHARS / 2);
+            search_parts.push(capped.to_lowercase());
         }
 
         let search_full_lower = search_parts.join(" ");
+        let mut seen_tokens: HashSet<String> = HashSet::new();
         let mut search_tokens_haystack = Vec::new();
-        // Keep full identifiers (model, route, backend, tool names) intact as fuzzy targets.
-        search_tokens_haystack.push(trace.model.to_lowercase());
-        search_tokens_haystack.push(trace.backend.to_lowercase());
-        search_tokens_haystack.push(display_route.to_lowercase());
-        if let Some(ref req_m) = requested_model {
-            search_tokens_haystack.push(req_m.to_lowercase());
-        }
-        if let Some(ref req_val) = parsed_req {
-            for name in extract_declared_tool_names(req_val) {
-                search_tokens_haystack.push(name.to_lowercase());
-            }
-        }
-        for tc in resolve_trace_tool_calls(&trace) {
-            if !tc.function.name.is_empty() {
-                search_tokens_haystack.push(tc.function.name.to_lowercase());
+        // Keep full identifiers (model, route, backend, tool names) intact first.
+        for tok in priority_tokens {
+            if !tok.is_empty() && seen_tokens.insert(tok.clone()) {
+                search_tokens_haystack.push(tok);
             }
         }
         for word in search_full_lower
             .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']'))
             .filter(|w| !w.is_empty())
         {
-            search_tokens_haystack.push(word.to_string());
+            if search_tokens_haystack.len() >= MAX_SEARCH_TOKENS {
+                break;
+            }
+            let w = word.to_string();
+            if seen_tokens.insert(w.clone()) {
+                search_tokens_haystack.push(w);
+            }
         }
 
         Self {
@@ -354,10 +392,13 @@ pub struct TuiApp {
     active_tab: DetailTab,
     input_mode: InputMode,
     modal: Option<ActiveModal>,
+    modal_trace: Option<CompletedTrace>,
     search_query: String,
     selected_filtered_idx: usize,
     selected_trace_id: Option<String>,
-    detail_scroll: u16,
+    detail_scroll: Cell<u16>,
+    last_detail_max_scroll: Cell<Option<u16>>,
+    last_detail_page_step: Cell<u16>,
     toast: Option<StatusToast>,
     should_quit: bool,
 }
@@ -380,10 +421,13 @@ impl TuiApp {
             active_tab: DetailTab::Conversation,
             input_mode: InputMode::Normal,
             modal: None,
+            modal_trace: None,
             search_query: String::new(),
             selected_filtered_idx: 0,
             selected_trace_id: None,
-            detail_scroll: 0,
+            detail_scroll: Cell::new(0),
+            last_detail_max_scroll: Cell::new(None),
+            last_detail_page_step: Cell::new(10),
             toast: None,
             should_quit: false,
         }
@@ -429,8 +473,13 @@ impl TuiApp {
     pub fn set_active_tab(&mut self, tab: DetailTab) {
         if self.active_tab != tab {
             self.active_tab = tab;
-            self.detail_scroll = 0;
+            self.reset_detail_scroll();
         }
+    }
+
+    fn reset_detail_scroll(&self) {
+        self.detail_scroll.set(0);
+        self.last_detail_max_scroll.set(None);
     }
 
     pub fn input_mode(&self) -> InputMode {
@@ -447,7 +496,7 @@ impl TuiApp {
     }
 
     pub fn detail_scroll(&self) -> u16 {
-        self.detail_scroll
+        self.detail_scroll.get()
     }
 
     pub fn metrics(&self) -> &MetricsTracker {
@@ -511,8 +560,13 @@ impl TuiApp {
         self.traces.push_front(entry);
 
         if was_following_top || prev_selected_id.is_none() {
+            let new_top_id = self.filtered_entries().first().map(|e| e.trace.id.clone());
+            let changed = new_top_id != prev_selected_id;
             self.selected_filtered_idx = 0;
-            self.selected_trace_id = self.filtered_entries().first().map(|e| e.trace.id.clone());
+            self.selected_trace_id = new_top_id;
+            if changed {
+                self.reset_detail_scroll();
+            }
         } else {
             self.selected_trace_id = prev_selected_id;
             self.reconcile_selection();
@@ -568,7 +622,7 @@ impl TuiApp {
         drop(filtered);
         self.selected_filtered_idx = clamped_idx;
         self.selected_trace_id = Some(new_id);
-        self.detail_scroll = 0;
+        self.reset_detail_scroll();
     }
 
     pub fn select_next(&mut self) {
@@ -582,7 +636,7 @@ impl TuiApp {
             drop(filtered);
             self.selected_filtered_idx = next;
             self.selected_trace_id = Some(new_id);
-            self.detail_scroll = 0;
+            self.reset_detail_scroll();
         }
     }
 
@@ -597,7 +651,7 @@ impl TuiApp {
             drop(filtered);
             self.selected_filtered_idx = prev;
             self.selected_trace_id = Some(new_id);
-            self.detail_scroll = 0;
+            self.reset_detail_scroll();
         }
     }
 
@@ -608,9 +662,12 @@ impl TuiApp {
         }
         let new_id = filtered[0].trace.id.clone();
         drop(filtered);
+        let changed = self.selected_trace_id.as_deref() != Some(new_id.as_str());
         self.selected_filtered_idx = 0;
         self.selected_trace_id = Some(new_id);
-        self.detail_scroll = 0;
+        if changed {
+            self.reset_detail_scroll();
+        }
     }
 
     pub fn select_last(&mut self) {
@@ -621,17 +678,33 @@ impl TuiApp {
         let last = filtered.len() - 1;
         let new_id = filtered[last].trace.id.clone();
         drop(filtered);
+        let changed = self.selected_trace_id.as_deref() != Some(new_id.as_str());
         self.selected_filtered_idx = last;
         self.selected_trace_id = Some(new_id);
-        self.detail_scroll = 0;
+        if changed {
+            self.reset_detail_scroll();
+        }
     }
 
     pub fn scroll_detail_down(&mut self, lines: u16) {
-        self.detail_scroll = self.detail_scroll.saturating_add(lines);
+        let next = self.detail_scroll.get().saturating_add(lines);
+        let clamped = match self.last_detail_max_scroll.get() {
+            Some(max_scroll) => next.min(max_scroll),
+            None => next,
+        };
+        self.detail_scroll.set(clamped);
     }
 
     pub fn scroll_detail_up(&mut self, lines: u16) {
-        self.detail_scroll = self.detail_scroll.saturating_sub(lines);
+        self.detail_scroll
+            .set(self.detail_scroll.get().saturating_sub(lines));
+    }
+
+    fn detail_page_step(&self) -> u16 {
+        match self.active_tab {
+            DetailTab::Metrics => self.last_detail_page_step.get().max(1),
+            _ => 10,
+        }
     }
 
     /// Processes a single keyboard event and returns an optional [`TuiAction`] for the runner.
@@ -671,6 +744,9 @@ impl TuiApp {
                     match key.code {
                         KeyCode::Esc => {
                             editing_model = false;
+                            if let Some(opt) = options.get(selected) {
+                                custom_model = opt.model.clone();
+                            }
                             self.modal = Some(ActiveModal::ReplayPicker {
                                 trace_id,
                                 options,
@@ -735,7 +811,10 @@ impl TuiApp {
                 }
 
                 match key.code {
-                    KeyCode::Esc => None,
+                    KeyCode::Esc => {
+                        self.modal_trace = None;
+                        None
+                    }
                     KeyCode::Down | KeyCode::Char('j') => {
                         if !options.is_empty() {
                             selected = (selected + 1).min(options.len() - 1);
@@ -775,9 +854,12 @@ impl TuiApp {
                         });
                         None
                     }
-                    KeyCode::Enter => {
-                        self.confirm_replay_selection(&trace_id, &options, selected, None)
-                    }
+                    KeyCode::Enter => self.confirm_replay_selection(
+                        &trace_id,
+                        &options,
+                        selected,
+                        Some(&custom_model),
+                    ),
                     _ => {
                         self.modal = Some(ActiveModal::ReplayPicker {
                             trace_id,
@@ -794,7 +876,10 @@ impl TuiApp {
                 trace_id,
                 mut selected,
             } => match key.code {
-                KeyCode::Esc => None,
+                KeyCode::Esc => {
+                    self.modal_trace = None;
+                    None
+                }
                 KeyCode::Char('1') => self.confirm_export_selection(&trace_id, ExportFormat::Curl),
                 KeyCode::Char('2') => self.confirm_export_selection(&trace_id, ExportFormat::Json),
                 KeyCode::Char('3') => self.confirm_export_selection(&trace_id, ExportFormat::Md),
@@ -830,8 +915,15 @@ impl TuiApp {
         selected: usize,
         model_override: Option<&str>,
     ) -> Option<TuiAction> {
+        let snap_trace = self.modal_trace.take();
         let opt = options.get(selected)?;
-        let trace = self.find_trace_by_id(trace_id).cloned()?;
+        let Some(trace) = snap_trace
+            .filter(|t| t.id == trace_id)
+            .or_else(|| self.find_trace_by_id(trace_id).cloned())
+        else {
+            self.set_toast(format!("Trace '{trace_id}' is no longer available"), true);
+            return None;
+        };
         let model = model_override
             .map(str::trim)
             .filter(|m| !m.is_empty())
@@ -851,7 +943,14 @@ impl TuiApp {
         trace_id: &str,
         format: ExportFormat,
     ) -> Option<TuiAction> {
-        let trace = self.find_trace_by_id(trace_id).cloned()?;
+        let snap_trace = self.modal_trace.take();
+        let Some(trace) = snap_trace
+            .filter(|t| t.id == trace_id)
+            .or_else(|| self.find_trace_by_id(trace_id).cloned())
+        else {
+            self.set_toast(format!("Trace '{trace_id}' is no longer available"), true);
+            return None;
+        };
         let fmt_label = match format {
             ExportFormat::Curl => "curl",
             ExportFormat::Json => "json",
@@ -944,8 +1043,10 @@ impl TuiApp {
             .first()
             .map(|o| o.model.clone())
             .unwrap_or_else(|| trace.model.clone());
+        let trace_id = trace.id.clone();
+        self.modal_trace = Some(trace);
         self.modal = Some(ActiveModal::ReplayPicker {
-            trace_id: trace.id,
+            trace_id,
             options,
             selected: 0,
             editing_model: false,
@@ -954,12 +1055,14 @@ impl TuiApp {
     }
 
     fn open_export_picker(&mut self) {
-        let Some(trace) = self.selected_trace() else {
+        let Some(trace) = self.selected_trace().cloned() else {
             self.set_toast("No trace selected to export", true);
             return;
         };
+        let trace_id = trace.id.clone();
+        self.modal_trace = Some(trace);
         self.modal = Some(ActiveModal::ExportPicker {
-            trace_id: trace.id.clone(),
+            trace_id,
             selected: 0,
         });
     }
@@ -1066,19 +1169,23 @@ impl TuiApp {
                 None
             }
             KeyCode::PageDown => {
-                self.scroll_detail_down(10);
+                let step = self.detail_page_step();
+                self.scroll_detail_down(step);
                 None
             }
             KeyCode::PageUp => {
-                self.scroll_detail_up(10);
+                let step = self.detail_page_step();
+                self.scroll_detail_up(step);
                 None
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.scroll_detail_down(10);
+                let step = self.detail_page_step();
+                self.scroll_detail_down(step);
                 None
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.scroll_detail_up(10);
+                let step = self.detail_page_step();
+                self.scroll_detail_up(step);
                 None
             }
             _ => None,
@@ -1353,11 +1460,16 @@ impl TuiApp {
             ));
         }
 
-        let header = Paragraph::new(vec![Line::from(line1), Line::from(line2)]).block(
+        let block = if area.height <= 3 {
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(Color::DarkGray))
+        } else {
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        );
+                .border_style(Style::default().fg(Color::DarkGray))
+        };
+        let header = Paragraph::new(vec![Line::from(line1), Line::from(line2)]).block(block);
         frame.render_widget(header, area);
     }
 
@@ -1462,34 +1574,45 @@ impl TuiApp {
                 let has_tools = trace.has_tool_calls || !trace.tool_calls.is_empty();
                 let tool_suffix_len = if has_tools { 7 } else { 0 }; // " [TOOL]"
 
-                // Reserve space for marker (2) + time (8) + spaces (3) + badge + latency + tool badge.
-                let fixed_len =
-                    2 + time.len() + 1 + tool_suffix_len + 1 + badge_text.len() + 1 + latency.len();
-                let model_budget = max_width.saturating_sub(fixed_len).max(4);
+                // Adapt timestamp format (HH:MM:SS -> HH:MM -> omitted) so route, [TOOL], badge,
+                // and latency never clip off the right edge on 80x24 or 50x15 terminals.
+                let base_fixed = 2 + tool_suffix_len + 1 + badge_text.len() + 1 + latency.len();
+                let time_hms_len = time.chars().count();
+                let time_hm: String = time.chars().take(5).collect();
+                let time_hm_len = time_hm.chars().count();
+
+                let (shown_time, fixed_len) = if max_width >= base_fixed + time_hms_len + 1 + 4 {
+                    (Some(time), base_fixed + time_hms_len + 1)
+                } else if max_width >= base_fixed + time_hm_len + 1 + 3 {
+                    (Some(time_hm), base_fixed + time_hm_len + 1)
+                } else {
+                    (None, base_fixed)
+                };
+                let model_budget = max_width.saturating_sub(fixed_len).max(1);
                 let route_display = truncate_chars(&entry.display_route, model_budget);
 
-                let mut spans = vec![
-                    Span::styled(
-                        marker,
-                        Style::default()
-                            .fg(if is_selected {
-                                Color::Cyan
-                            } else {
-                                Color::DarkGray
-                            })
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(time, Style::default().fg(Color::DarkGray)),
-                    Span::raw(" "),
-                    Span::styled(
-                        route_display,
-                        Style::default().fg(if is_selected {
-                            Color::White
+                let mut spans = vec![Span::styled(
+                    marker,
+                    Style::default()
+                        .fg(if is_selected {
+                            Color::Cyan
                         } else {
-                            Color::Gray
-                        }),
-                    ),
-                ];
+                            Color::DarkGray
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )];
+                if let Some(t) = shown_time {
+                    spans.push(Span::styled(t, Style::default().fg(Color::DarkGray)));
+                    spans.push(Span::raw(" "));
+                }
+                spans.push(Span::styled(
+                    route_display,
+                    Style::default().fg(if is_selected {
+                        Color::White
+                    } else {
+                        Color::Gray
+                    }),
+                ));
 
                 if has_tools {
                     spans.push(Span::raw(" "));
@@ -1622,22 +1745,37 @@ impl TuiApp {
                     )));
 
                     let content = extract_message_content(msg.get("content"));
+                    let history_tool_calls = msg.get("tool_calls").and_then(Value::as_array);
+                    let mut rendered_any = false;
                     if !content.is_empty() {
+                        rendered_any = true;
                         for text_line in content.lines() {
                             lines.push(Line::from(format!("  {text_line}")));
                         }
-                    } else if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                    }
+                    if let Some(tcs) = history_tool_calls {
                         for tc in tcs {
+                            rendered_any = true;
                             let fname = tc
                                 .pointer("/function/name")
                                 .and_then(Value::as_str)
                                 .unwrap_or("unknown");
+                            let args_preview = tc
+                                .pointer("/function/arguments")
+                                .and_then(Value::as_str)
+                                .map(|s| truncate_chars(s, 80))
+                                .filter(|s| !s.is_empty());
+                            let label = match args_preview {
+                                Some(args) => format!("  [tool_call: {fname}({args})]"),
+                                None => format!("  [tool_call: {fname}]"),
+                            };
                             lines.push(Line::from(Span::styled(
-                                format!("  [tool_call: {fname}]"),
+                                label,
                                 Style::default().fg(Color::Yellow),
                             )));
                         }
-                    } else {
+                    }
+                    if !rendered_any {
                         lines.push(Line::from(Span::styled(
                             "  (empty)",
                             Style::default().fg(Color::DarkGray),
@@ -1734,10 +1872,7 @@ impl TuiApp {
             )));
         }
 
-        let p = Paragraph::new(Text::from(lines))
-            .wrap(Wrap { trim: false })
-            .scroll((self.detail_scroll, 0));
-        frame.render_widget(p, area);
+        self.render_scrollable_paragraph(frame, area, lines);
     }
 
     fn render_tools_tab(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -1882,10 +2017,7 @@ impl TuiApp {
             }
         }
 
-        let p = Paragraph::new(Text::from(lines))
-            .wrap(Wrap { trim: false })
-            .scroll((self.detail_scroll, 0));
-        frame.render_widget(p, area);
+        self.render_scrollable_paragraph(frame, area, lines);
     }
 
     fn render_raw_tab(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -1984,7 +2116,8 @@ impl TuiApp {
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
         )));
-        for json_line in pretty_json_or_raw(&trace.request_json).lines() {
+        for json_line in pretty_json_capped(&trace.request_json, MAX_RAW_TAB_DISPLAY_BYTES).lines()
+        {
             lines.push(Line::from(format!("  {json_line}")));
         }
         lines.push(Line::raw(""));
@@ -1996,7 +2129,7 @@ impl TuiApp {
                 .add_modifier(Modifier::BOLD),
         )));
         if let Some(ref raw_resp) = trace.response_json {
-            for json_line in pretty_json_or_raw(raw_resp).lines() {
+            for json_line in pretty_json_capped(raw_resp, MAX_RAW_TAB_DISPLAY_BYTES).lines() {
                 lines.push(Line::from(format!("  {json_line}")));
             }
         } else if trace.stream {
@@ -2013,10 +2146,14 @@ impl TuiApp {
                 lines.push(Line::from(format!("  {json_line}")));
             }
         } else if let Some(ref err_msg) = trace.error_msg {
-            lines.push(Line::from(Span::styled(
-                format!("  {{\"error\": \"{err_msg}\"}}"),
-                Style::default().fg(Color::Red),
-            )));
+            let err_json = serde_json::to_string_pretty(&json!({ "error": err_msg }))
+                .unwrap_or_else(|_| "{}".to_string());
+            for err_line in err_json.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("  {err_line}"),
+                    Style::default().fg(Color::Red),
+                )));
+            }
         } else {
             lines.push(Line::from(Span::styled(
                 "  (no response body recorded)",
@@ -2024,9 +2161,24 @@ impl TuiApp {
             )));
         }
 
+        self.render_scrollable_paragraph(frame, area, lines);
+    }
+
+    fn render_scrollable_paragraph(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        lines: Vec<Line<'static>>,
+    ) {
+        let total_lines = wrapped_line_count(&lines, area.width).min(u16::MAX as usize) as u16;
+        let max_scroll = total_lines.saturating_sub(area.height);
+        let scroll = self.detail_scroll.get().min(max_scroll);
+        self.detail_scroll.set(scroll);
+        self.last_detail_max_scroll.set(Some(max_scroll));
+        self.last_detail_page_step.set(10);
         let p = Paragraph::new(Text::from(lines))
             .wrap(Wrap { trim: false })
-            .scroll((self.detail_scroll, 0));
+            .scroll((scroll, 0));
         frame.render_widget(p, area);
     }
 
@@ -2085,6 +2237,9 @@ impl TuiApp {
         }
 
         if snap.models.is_empty() {
+            self.detail_scroll.set(0);
+            self.last_detail_max_scroll.set(Some(0));
+            self.last_detail_page_step.set(1);
             let empty = Paragraph::new("No model metrics recorded yet.")
                 .style(Style::default().fg(Color::DarkGray))
                 .wrap(Wrap { trim: true });
@@ -2094,11 +2249,19 @@ impl TuiApp {
 
         // Render per-model sparkline cards stacked vertically within available height.
         let card_height: u16 = if charts_area.width >= 44 { 5 } else { 7 };
-        let scroll_offset = self.detail_scroll as usize;
-        let visible_models = snap
+        let visible_cards = (charts_area.height / card_height).max(1) as usize;
+        let max_scroll = snap
             .models
-            .iter()
-            .skip(scroll_offset.min(snap.models.len().saturating_sub(1)));
+            .len()
+            .saturating_sub(visible_cards)
+            .min(u16::MAX as usize) as u16;
+        let scroll_offset = self.detail_scroll.get().min(max_scroll);
+        self.detail_scroll.set(scroll_offset);
+        self.last_detail_max_scroll.set(Some(max_scroll));
+        self.last_detail_page_step
+            .set(visible_cards.clamp(1, u16::MAX as usize) as u16);
+
+        let visible_models = snap.models.iter().skip(scroll_offset as usize);
 
         let mut cursor_y = charts_area.y;
         let max_y = charts_area.y.saturating_add(charts_area.height);
@@ -2208,15 +2371,23 @@ impl TuiApp {
                 ),
                 Span::raw(format!("/{}", self.search_query)),
                 Span::styled(
-                    "  [Enter] keep  [Esc] clear  [Up/Down] select",
+                    if area.width >= 60 {
+                        "  [Enter] keep  [Esc] clear  [Up/Down] select"
+                    } else {
+                        "  [Enter] [Esc]"
+                    },
                     Style::default().fg(Color::DarkGray),
                 ),
             ])
         } else {
-            Line::from(vec![Span::styled(
-                "[1-4] tab  [/] search  [j/k] select  [J/K] scroll  [r] replay  [c] cache mode  [e] export  [q] quit",
-                Style::default().fg(Color::Gray),
-            )])
+            let text = if area.width >= 100 {
+                "[1-4] tab  [/] search  [j/k] select  [J/K] scroll  [r] replay  [c] cache mode  [e] export  [q] quit"
+            } else if area.width >= 73 {
+                "[1-4] tab  [/] search  [r] replay  [c] cache mode  [e] export  [q] quit"
+            } else {
+                "[1-4] [/] [r]eplay [c]ache [e]xport [q]uit"
+            };
+            Line::from(vec![Span::styled(text, Style::default().fg(Color::Gray))])
         };
 
         let mut lines = Vec::new();
@@ -2243,6 +2414,70 @@ impl TuiApp {
         );
         frame.render_widget(footer, area);
     }
+}
+
+fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
+    let max_w = usize::from(width);
+    if max_w == 0 {
+        return 0;
+    }
+    let mut total = 0usize;
+    for line in lines {
+        let line_w = line.width();
+        if line_w <= max_w {
+            total = total.saturating_add(1);
+            continue;
+        }
+        // Simulate word-wrapping (`Wrap { trim: false }`) using ratatui's display width.
+        let mut flat = String::new();
+        for span in &line.spans {
+            flat.push_str(span.content.as_ref());
+        }
+        let mut rows = 1usize;
+        let mut col = 0usize;
+        let mut chars = flat.char_indices().peekable();
+        while let Some(&(start, first)) = chars.peek() {
+            let is_ws = first.is_whitespace();
+            let mut end = start + first.len_utf8();
+            chars.next();
+            while let Some(&(idx, ch)) = chars.peek() {
+                if ch.is_whitespace() != is_ws {
+                    break;
+                }
+                end = idx + ch.len_utf8();
+                chars.next();
+            }
+            let token = &flat[start..end];
+            let tok_w = Span::raw(token).width();
+            if col == 0 {
+                if tok_w <= max_w {
+                    col = tok_w;
+                } else {
+                    let extra = (tok_w - 1) / max_w;
+                    rows = rows.saturating_add(extra);
+                    let rem = tok_w % max_w;
+                    col = if rem == 0 { max_w } else { rem };
+                }
+            } else if col + tok_w <= max_w {
+                col += tok_w;
+            } else if is_ws {
+                // Whitespace exceeding the right edge wraps onto the next row cleanly.
+                rows = rows.saturating_add(1);
+                col = tok_w % max_w;
+            } else if tok_w <= max_w {
+                rows = rows.saturating_add(1);
+                col = tok_w;
+            } else {
+                rows = rows.saturating_add(1);
+                let extra = (tok_w - 1) / max_w;
+                rows = rows.saturating_add(extra);
+                let rem = tok_w % max_w;
+                col = if rem == 0 { max_w } else { rem };
+            }
+        }
+        total = total.saturating_add(rows);
+    }
+    total
 }
 
 fn render_sparkline_panel(
@@ -2389,8 +2624,12 @@ fn extract_message_content(content: Option<&Value>) -> String {
             .filter_map(|part| {
                 if let Some(s) = part.as_str() {
                     Some(s.to_string())
+                } else if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    Some(text.to_string())
                 } else {
-                    part.get("text").and_then(Value::as_str).map(str::to_owned)
+                    part.get("type")
+                        .and_then(Value::as_str)
+                        .map(|kind| format!("[{kind}]"))
                 }
             })
             .collect::<Vec<_>>()
@@ -2438,13 +2677,42 @@ fn pretty_json_or_raw(raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
+fn pretty_json_capped(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return pretty_json_or_raw(raw);
+    }
+    let slice = truncate_utf8_bytes(raw, max_bytes);
+    let omitted = raw.len().saturating_sub(slice.len());
+    format!(
+        "{slice}\n... (truncated {omitted} bytes for live view; press [e] -> JSON for full payload)"
+    )
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+fn take_chars(input: &str, max_chars: usize) -> &str {
+    match input.char_indices().nth(max_chars) {
+        Some((idx, _)) => &input[..idx],
+        None => input,
+    }
+}
+
 fn format_hms(ts: &str) -> String {
     if let Ok(dt) = DateTime::parse_from_rfc3339(ts) {
         return dt.format("%H:%M:%S").to_string();
     }
     if let Some((_, time_part)) = ts.split_once('T') {
         let chars: String = time_part.chars().take(8).collect();
-        if chars.len() == 8 {
+        if chars.chars().count() == 8 && chars.is_ascii() {
             return chars;
         }
     }
@@ -2514,6 +2782,13 @@ fn sanitize_filename_component(raw: &str) -> String {
     }
 }
 
+fn sanitize_shell_comment(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// Formats a captured trace as a reproducible `curl` command, structured JSON, or Markdown report.
 pub fn format_trace_export(
     trace: &CompletedTrace,
@@ -2522,7 +2797,13 @@ pub fn format_trace_export(
 ) -> String {
     match format {
         ExportFormat::Curl => {
-            let endpoint = if trace.endpoint.starts_with('/') {
+            let endpoint = if trace.endpoint.starts_with('/')
+                && !trace.endpoint.starts_with("//")
+                && !trace
+                    .endpoint
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
                 trace.endpoint.as_str()
             } else {
                 "/v1/chat/completions"
@@ -2533,7 +2814,9 @@ pub fn format_trace_export(
             let quoted_body = shell_single_quote(&trace.request_json);
             format!(
                 "#!/usr/bin/env bash\n# llmtap trace {} ({} / {})\ncurl -sS{stream_flag} -X POST {quoted_url} \\\n  -H 'Content-Type: application/json' \\\n  -d {quoted_body}\n",
-                trace.id, trace.backend, trace.model
+                sanitize_shell_comment(&trace.id),
+                sanitize_shell_comment(&trace.backend),
+                sanitize_shell_comment(&trace.model)
             )
         }
         ExportFormat::Json => {
@@ -2580,10 +2863,13 @@ pub fn format_trace_export(
             md.push_str(&format!("| Backend | `{}` |\n", trace.backend));
             md.push_str(&format!("| Model | `{}` |\n", trace.model));
             md.push_str(&format!("| Status | `{}` |\n", trace.status_code));
-            md.push_str(&format!(
-                "| Cache | `{}` |\n",
-                if trace.cache_hit { "HIT" } else { "MISS" }
-            ));
+            let cache_status = trace
+                .response_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-llmtap-cache"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or(if trace.cache_hit { "HIT" } else { "MISS" });
+            md.push_str(&format!("| Cache | `{cache_status}` |\n"));
             md.push_str(&format!(
                 "| TTFT | `{}` |\n",
                 trace
@@ -2663,11 +2949,28 @@ pub fn export_trace_to_dir(
     };
     let safe_id = sanitize_filename_component(&trace.id);
     let stamp = Utc::now().format("%Y%m%d-%H%M%S-%3f");
-    let filename = format!("llmtap-trace-{safe_id}-{stamp}.{ext}");
-    let path = dir.join(filename);
     let content = format_trace_export(trace, bind_addr, format);
-    std::fs::write(&path, content)?;
-    Ok(path)
+
+    for attempt in 0u32..100 {
+        let filename = if attempt == 0 {
+            format!("llmtap-trace-{safe_id}-{stamp}.{ext}")
+        } else {
+            format!("llmtap-trace-{safe_id}-{stamp}-{attempt}.{ext}")
+        };
+        let path = dir.join(filename);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes())?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(LlmtapError::Io(err)),
+        }
+    }
+    Err(LlmtapError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique export filename after 100 attempts",
+    )))
 }
 
 struct AsyncNotice {
@@ -2680,6 +2983,7 @@ struct AsyncNotice {
 /// thread so Tokio worker threads never block.
 pub async fn run_tui(state: Arc<ProxyState>, bind_addr: SocketAddr) -> Result<()> {
     install_terminal_panic_hook();
+    ensure_interactive_tty()?;
 
     // Subscribe BEFORE querying SQLite so traces completing during startup are never missed.
     let mut trace_rx = state.subscribe_traces();
@@ -2721,7 +3025,7 @@ pub async fn run_tui(state: Arc<ProxyState>, bind_addr: SocketAddr) -> Result<()
     let input_thread = std::thread::Builder::new()
         .name("llmtap-tui-input".to_string())
         .spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
+            while !stop_flag.load(Ordering::Acquire) {
                 match crossterm::event::poll(Duration::from_millis(50)) {
                     Ok(true) => match crossterm::event::read() {
                         Ok(ev) => {
@@ -2774,17 +3078,37 @@ pub async fn run_tui(state: Arc<ProxyState>, bind_addr: SocketAddr) -> Result<()
                                         .replay_trace(&trace, Some(&backend), Some(&model))
                                         .await
                                     {
-                                        Ok(done) => AsyncNotice {
-                                            message: format!(
-                                                "Replay complete: {}/{} (HTTP {}, {})",
-                                                done.backend,
-                                                done.model,
-                                                done.status_code,
-                                                format_latency(done.total_ms)
-                                            ),
-                                            is_error: done.status_code >= 400
-                                                || done.error_msg.is_some(),
-                                        },
+                                        Ok(done) => {
+                                            let is_error = done.status_code >= 400
+                                                || done.error_msg.is_some();
+                                            let message = if let Some(ref err_msg) = done.error_msg
+                                            {
+                                                format!(
+                                                    "Replay error: {}/{} (HTTP {}: {})",
+                                                    done.backend,
+                                                    done.model,
+                                                    done.status_code,
+                                                    truncate_chars(err_msg, 60)
+                                                )
+                                            } else if done.status_code >= 400 {
+                                                format!(
+                                                    "Replay HTTP {}: {}/{} ({})",
+                                                    done.status_code,
+                                                    done.backend,
+                                                    done.model,
+                                                    format_latency(done.total_ms)
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Replay complete: {}/{} (HTTP {}, {})",
+                                                    done.backend,
+                                                    done.model,
+                                                    done.status_code,
+                                                    format_latency(done.total_ms)
+                                                )
+                                            };
+                                            AsyncNotice { message, is_error }
+                                        }
                                         Err(err) => AsyncNotice {
                                             message: format!("Replay failed: {err}"),
                                             is_error: true,
@@ -2859,11 +3183,17 @@ pub async fn run_tui(state: Arc<ProxyState>, bind_addr: SocketAddr) -> Result<()
         }
     };
 
-    stop_input.store(true, Ordering::Relaxed);
+    stop_input.store(true, Ordering::Release);
     drop(input_rx);
+    let _ = tokio::time::timeout(
+        Duration::from_millis(250),
+        tokio::task::spawn_blocking(move || {
+            let _ = input_thread.join();
+        }),
+    )
+    .await;
     drop(terminal);
     drop(guard);
-    let _ = input_thread.join();
 
     run_result
 }
@@ -3709,5 +4039,614 @@ mod tests {
         proxy.shutdown().await.expect("proxy shutdown");
         primary_mock.shutdown().await.expect("primary shutdown");
         alt_mock.shutdown().await.expect("alt shutdown");
+    }
+
+    #[test]
+    fn footer_legend_header_and_trace_list_do_not_clip_key_fields_across_sizes() {
+        let app = build_rich_app();
+
+        // Standard 80x24: footer must show [e] export and [q] quit, and [TOOL] row must show latency.
+        let text_80 = buffer_to_string(&render_to_buffer(&app, 80, 24));
+        assert!(
+            text_80.contains("[e] export"),
+            "80x24 footer must show [e] export:\n{text_80}"
+        );
+        assert!(
+            text_80.contains("[q] quit"),
+            "80x24 footer must show [q] quit:\n{text_80}"
+        );
+        assert!(
+            text_80.contains("[TOOL] MISS 210ms"),
+            "80x24 trace list must not clip latency on [TOOL] rows:\n{text_80}"
+        );
+
+        // Wide 140x40: footer shows full legend including scroll/select hints.
+        let text_140 = buffer_to_string(&render_to_buffer(&app, 140, 40));
+        assert!(text_140.contains("[j/k] select"));
+        assert!(text_140.contains("[q] quit"));
+
+        // Narrow 50x15: compact footer legend fits completely.
+        let text_50 = buffer_to_string(&render_to_buffer(&app, 50, 15));
+        assert!(
+            text_50.contains("[q]uit"),
+            "50x15 footer must show compact [q]uit:\n{text_50}"
+        );
+        assert!(
+            text_50.contains("[e]xport"),
+            "50x15 footer must show compact [e]xport:\n{text_50}"
+        );
+
+        // Short 80x10 (height < 12): header must still display BOTH line 1 and line 2.
+        let text_short = buffer_to_string(&render_to_buffer(&app, 80, 10));
+        assert!(
+            text_short.contains("llmtap v"),
+            "short terminal must show header line 1:\n{text_short}"
+        );
+        assert!(
+            text_short.contains("cache: deterministic"),
+            "short terminal must show header line 2:\n{text_short}"
+        );
+    }
+
+    #[test]
+    fn detail_scroll_clamps_on_tabs_1_to_3_and_pages_by_viewport_on_tab_4() {
+        let mut app = build_rich_app();
+
+        // Tabs 1-3: repeated PageDown must clamp cleanly so 1 'K' press scrolls up immediately.
+        for tab in [DetailTab::Conversation, DetailTab::Tools, DetailTab::Raw] {
+            app.set_active_tab(tab);
+            let _ = render_to_buffer(&app, 80, 24);
+            for _ in 0..30 {
+                app.handle_key_event(key(KeyCode::PageDown));
+            }
+            let _ = render_to_buffer(&app, 80, 24);
+            let clamped = app.detail_scroll();
+            app.handle_key_event(key(KeyCode::PageDown));
+            let _ = render_to_buffer(&app, 80, 24);
+            assert_eq!(
+                app.detail_scroll(),
+                clamped,
+                "Tab {tab:?} scroll should stay clamped at max_scroll"
+            );
+            if clamped > 0 {
+                app.handle_key_event(key(KeyCode::Char('K')));
+                assert_eq!(
+                    app.detail_scroll(),
+                    clamped - 1,
+                    "single 'K' press on Tab {tab:?} should immediately move up from clamped bottom"
+                );
+            }
+        }
+
+        // Tab 4: add 6 distinct models so viewport fits ~2 cards at 80x24.
+        let mut metrics_app = TuiApp::new(
+            "127.0.0.1:8080",
+            CacheMode::Deterministic,
+            sample_backends(),
+        );
+        for i in 0..6 {
+            metrics_app.push_trace(make_trace(
+                &format!("tm-{i}"),
+                "2026-12-27T14:30:00Z",
+                "ollama",
+                &format!("model-{i:02}"),
+                false,
+                200,
+                json!({"model": format!("model-{i:02}"), "messages": [{"role": "user", "content": "hi"}]})
+                    .to_string(),
+                "ok",
+                Vec::new(),
+            ));
+        }
+        metrics_app.set_active_tab(DetailTab::Metrics);
+        let _ = render_to_buffer(&metrics_app, 80, 24);
+        let initial_step = metrics_app.last_detail_page_step.get();
+        assert!(
+            (1..=4).contains(&initial_step),
+            "expected Tab 4 page step to reflect viewport card count, got {initial_step}"
+        );
+        metrics_app.handle_key_event(key(KeyCode::PageDown));
+        assert_eq!(
+            metrics_app.detail_scroll(),
+            initial_step,
+            "Tab 4 PageDown should advance by visible card count, not jump by 10"
+        );
+        for _ in 0..10 {
+            metrics_app.handle_key_event(key(KeyCode::PageDown));
+        }
+        let max_scroll = metrics_app.detail_scroll();
+        assert!(
+            max_scroll < 6,
+            "Tab 4 scroll must clamp to models.len() - visible_cards, got {max_scroll}"
+        );
+        metrics_app.handle_key_event(key(KeyCode::Char('K')));
+        assert_eq!(
+            metrics_app.detail_scroll(),
+            max_scroll.saturating_sub(1),
+            "single 'K' press on Tab 4 should immediately scroll back 1 model"
+        );
+    }
+
+    #[test]
+    fn replay_picker_tab_preserves_custom_model_esc_reverts_and_eviction_is_safe() {
+        let mut app = build_rich_app();
+
+        // 1. Edit model with 'm', return to list with Tab (keeping custom model), confirm with Enter.
+        app.handle_key_event(key(KeyCode::Char('r')));
+        app.handle_key_event(key(KeyCode::Char('m')));
+        for ch in "-custom".chars() {
+            app.handle_key_event(key(KeyCode::Char(ch)));
+        }
+        app.handle_key_event(key(KeyCode::Tab));
+        match app.active_modal() {
+            Some(ActiveModal::ReplayPicker {
+                editing_model,
+                custom_model,
+                ..
+            }) => {
+                assert!(!editing_model);
+                assert!(custom_model.ends_with("-custom"));
+            }
+            other => panic!("expected ReplayPicker after Tab, got {other:?}"),
+        }
+        match app.handle_key_event(key(KeyCode::Enter)) {
+            Some(TuiAction::Replay { model, .. }) => {
+                assert!(
+                    model.ends_with("-custom"),
+                    "Enter after Tab must honor custom model, got {model}"
+                );
+            }
+            other => panic!("expected Replay action, got {other:?}"),
+        }
+
+        // 2. Edit model with 'm', cancel edit with Esc -> reverts to option's original model.
+        app.handle_key_event(key(KeyCode::Char('r')));
+        app.handle_key_event(key(KeyCode::Char('m')));
+        for ch in "-discard".chars() {
+            app.handle_key_event(key(KeyCode::Char(ch)));
+        }
+        app.handle_key_event(key(KeyCode::Esc));
+        match app.handle_key_event(key(KeyCode::Enter)) {
+            Some(TuiAction::Replay { model, .. }) => {
+                assert_eq!(
+                    model, "qwen2.5:1.5b",
+                    "Esc while editing should revert custom model"
+                );
+            }
+            other => panic!("expected Replay action, got {other:?}"),
+        }
+
+        // 3. Evict target trace (> MAX_TUI_TRACES) while modal is open -> confirm still succeeds.
+        app.handle_key_event(key(KeyCode::Char('r')));
+        for i in 0..(MAX_TUI_TRACES + 20) {
+            app.push_trace(make_trace(
+                &format!("evict-{i}"),
+                "2026-12-27T14:40:00Z",
+                "ollama",
+                "qwen2.5:1.5b",
+                false,
+                200,
+                json!({"model": "qwen2.5:1.5b", "messages": [{"role": "user", "content": "flood"}]})
+                    .to_string(),
+                "ok",
+                Vec::new(),
+            ));
+        }
+        assert!(
+            app.find_trace_by_id("t-hit").is_none(),
+            "original trace should have been evicted from ring"
+        );
+        match app.handle_key_event(key(KeyCode::Enter)) {
+            Some(TuiAction::Replay { trace, .. }) => {
+                assert_eq!(
+                    trace.id, "t-hit",
+                    "modal should retain snapshotted trace even after ring eviction"
+                );
+            }
+            other => panic!("expected Replay action despite eviction, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn conversation_renders_assistant_content_plus_tool_calls_and_raw_escapes_errors() {
+        let mut app = TuiApp::new(
+            "127.0.0.1:8080",
+            CacheMode::Deterministic,
+            sample_backends(),
+        );
+        let mut trace = make_trace(
+            "t-combo",
+            "2026-12-27T14:45:00Z",
+            "ollama",
+            "qwen2.5:7b",
+            false,
+            502,
+            json!({
+                "model": "qwen2.5:7b",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Inspect this image"},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+                        ]
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Checking weather now.",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "lookup_weather",
+                                "arguments": "{\"city\":\"Tunis\"}"
+                            }
+                        }]
+                    }
+                ]
+            })
+            .to_string(),
+            "",
+            Vec::new(),
+        );
+        trace.stream = false;
+        trace.error_msg = Some("upstream \"quoted\"\nsecond line".to_string());
+        app.push_trace(trace);
+
+        app.set_active_tab(DetailTab::Conversation);
+        let conv_text = buffer_to_string(&render_to_buffer(&app, 120, 35));
+        assert!(conv_text.contains("Inspect this image"));
+        assert!(conv_text.contains("[image_url]"));
+        assert!(conv_text.contains("Checking weather now."));
+        assert!(
+            conv_text.contains("[tool_call: lookup_weather("),
+            "assistant history with content must ALSO render tool_calls:\n{conv_text}"
+        );
+
+        app.set_active_tab(DetailTab::Raw);
+        app.scroll_detail_down(40);
+        let raw_text = buffer_to_string(&render_to_buffer(&app, 120, 35));
+        assert!(
+            raw_text.contains(r#"upstream \"quoted\"\nsecond line"#),
+            "Raw tab error JSON must properly escape quotes and newlines:\n{raw_text}"
+        );
+    }
+
+    #[test]
+    fn push_trace_handles_scroll_reset_and_non_zero_selection_across_eviction() {
+        let mut app = build_rich_app();
+        app.set_active_tab(DetailTab::Raw);
+        let _ = render_to_buffer(&app, 100, 24);
+        app.scroll_detail_down(8);
+        assert_eq!(app.detail_scroll(), 8);
+
+        // Under an active filter that keeps the same trace selected, detail_scroll stays intact,
+        // and a non-matching trace must NOT reset detail_scroll.
+        app.set_search_query("qwen2.5:1.5b");
+        assert_eq!(app.detail_scroll(), 8);
+        app.push_trace(make_trace(
+            "t-unmatched",
+            "2026-12-27T14:50:00Z",
+            "llamacpp",
+            "other-model",
+            false,
+            200,
+            json!({"model": "other-model", "messages": [{"role": "user", "content": "nope"}]})
+                .to_string(),
+            "nope",
+            Vec::new(),
+        ));
+        assert_eq!(
+            app.detail_scroll(),
+            8,
+            "non-matching trace should preserve current selection and detail_scroll"
+        );
+
+        // A matching trace arriving while following top (idx == 0) switches selection and resets scroll.
+        app.push_trace(make_trace(
+            "t-matched-top",
+            "2026-12-27T14:50:01Z",
+            "ollama",
+            "qwen2.5:1.5b",
+            false,
+            200,
+            json!({"model": "qwen2.5:1.5b", "messages": [{"role": "user", "content": "top"}]})
+                .to_string(),
+            "top",
+            Vec::new(),
+        ));
+        assert_eq!(
+            app.selected_trace().map(|t| t.id.as_str()),
+            Some("t-matched-top")
+        );
+        assert_eq!(
+            app.detail_scroll(),
+            0,
+            "switching to new top trace must reset detail_scroll to 0"
+        );
+
+        // Hold a non-zero selection index and push > MAX_TUI_TRACES to evict it safely.
+        app.set_search_query("");
+        app.select_next();
+        app.select_next();
+        let held_id = app.selected_trace().expect("held").id.clone();
+        for i in 0..(MAX_TUI_TRACES + 5) {
+            app.push_trace(make_trace(
+                &format!("bulk-{i}"),
+                "2026-12-27T14:55:00Z",
+                "ollama",
+                "qwen2.5:1.5b",
+                false,
+                200,
+                json!({"model": "qwen2.5:1.5b", "messages": [{"role": "user", "content": "m"}]})
+                    .to_string(),
+                "ok",
+                Vec::new(),
+            ));
+        }
+        assert_eq!(app.trace_count(), MAX_TUI_TRACES);
+        assert_eq!(app.seen_ids.len(), MAX_TUI_TRACES);
+        let selected = app.selected_trace().expect("selection stays valid");
+        assert_ne!(selected.id, held_id, "held trace should have been evicted");
+        let _ = render_to_buffer(&app, 80, 24);
+    }
+
+    #[test]
+    fn export_sanitizes_curl_comment_and_avoids_same_millisecond_overwrite() {
+        let mut trace = make_trace(
+            "t-export",
+            "2026-12-27T15:00:00Z",
+            "ollama",
+            "evil\nrm -rf /",
+            false,
+            200,
+            json!({"model": "evil", "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+            "ok",
+            Vec::new(),
+        );
+        trace.response_headers = vec![("x-llmtap-cache".to_string(), "BYPASS".to_string())];
+
+        let curl = format_trace_export(&trace, "127.0.0.1:8080", ExportFormat::Curl);
+        let comment_line = curl.lines().nth(1).expect("comment line");
+        assert!(comment_line.starts_with("# llmtap trace "));
+        assert!(
+            !curl.lines().any(|l| l.trim_start().starts_with("rm -rf")),
+            "newline in model name must never break out of bash comment:\n{curl}"
+        );
+
+        let md = format_trace_export(&trace, "127.0.0.1:8080", ExportFormat::Md);
+        assert!(
+            md.contains("| Cache | `BYPASS` |"),
+            "Markdown export should preserve BYPASS cache header:\n{md}"
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut paths = HashSet::new();
+        for _ in 0..5 {
+            let p = export_trace_to_dir(&trace, "127.0.0.1:8080", ExportFormat::Json, tmp.path())
+                .expect("export succeeds");
+            assert!(paths.insert(p), "each export must produce a unique file");
+        }
+        assert_eq!(paths.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn replay_trace_error_paths_record_failed_traces_and_reject_invalid_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Raw HTTP 500 server.
+        let err500_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 500");
+        let err500_addr = err500_listener.local_addr().expect("addr");
+        let err500_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = err500_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":{"message":"backend exploded"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // 2. Raw SSE mid-stream TCP reset server.
+        let sse_reset_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind sse");
+        let sse_reset_addr = sse_reset_listener.local_addr().expect("addr");
+        let sse_reset_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = sse_reset_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let chunk = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                    chunk.len(),
+                    chunk
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+                // Drop socket without terminal 0\r\n\r\n chunk to trigger mid-stream error.
+            }
+        });
+
+        // 3. Raw non-streaming truncated body server (triggers body read transport error).
+        let body_reset_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind body");
+        let body_reset_addr = body_reset_listener.local_addr().expect("addr");
+        let body_reset_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = body_reset_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"partial\":";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+                // Drop prematurely before 500 bytes.
+            }
+        });
+
+        // 4. Closed port for connection refused.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed");
+        let closed_addr = closed_listener.local_addr().expect("addr");
+        drop(closed_listener);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = Config {
+            server: ServerConfig {
+                bind: "127.0.0.1:0".to_string(),
+                allow_lan: false,
+            },
+            cache: CacheConfig {
+                mode: CacheMode::Deterministic,
+                db_path: tmp.path().join("replay_errors.db"),
+                ..CacheConfig::default()
+            },
+            backends: vec![
+                BackendConfig {
+                    name: "err500".to_string(),
+                    base_url: format!("http://{err500_addr}"),
+                    health_path: "/health".to_string(),
+                    timeout_ms: 2000,
+                },
+                BackendConfig {
+                    name: "ssereset".to_string(),
+                    base_url: format!("http://{sse_reset_addr}"),
+                    health_path: "/health".to_string(),
+                    timeout_ms: 2000,
+                },
+                BackendConfig {
+                    name: "bodyreset".to_string(),
+                    base_url: format!("http://{body_reset_addr}"),
+                    health_path: "/health".to_string(),
+                    timeout_ms: 2000,
+                },
+                BackendConfig {
+                    name: "dead".to_string(),
+                    base_url: format!("http://{closed_addr}"),
+                    health_path: "/health".to_string(),
+                    timeout_ms: 2000,
+                },
+            ],
+            routes: Vec::new(),
+        };
+
+        let storage = crate::Storage::open(&cfg.cache.db_path)
+            .await
+            .expect("open storage");
+        let state = Arc::new(ProxyState::new_with_storage(cfg, storage));
+        let mut trace_rx = state.subscribe_traces();
+
+        // A. Invalid request_json -> BadRequest.
+        let bad_json_trace = make_trace(
+            "t-badjson",
+            "2026-12-27T15:00:00Z",
+            "err500",
+            "m",
+            false,
+            200,
+            "{not valid json".to_string(),
+            "",
+            Vec::new(),
+        );
+        assert!(matches!(
+            state.replay_trace(&bad_json_trace, None, None).await,
+            Err(LlmtapError::BadRequest(_))
+        ));
+
+        // B. Unknown backend -> BadRequest.
+        let valid_non_stream = make_trace(
+            "t-valid",
+            "2026-12-27T15:00:00Z",
+            "err500",
+            "m",
+            false,
+            200,
+            json!({"model": "m", "stream": false, "messages": [{"role": "user", "content": "hi"}]})
+                .to_string(),
+            "",
+            Vec::new(),
+        );
+        assert!(matches!(
+            state
+                .replay_trace(&valid_non_stream, Some("nonexistent"), None)
+                .await,
+            Err(LlmtapError::BadRequest(_))
+        ));
+
+        // C. HTTP 500 -> Ok(trace) with status 500 + error_msg, recorded and broadcast.
+        let t500 = state
+            .replay_trace(&valid_non_stream, Some("err500"), Some("m"))
+            .await
+            .expect("500 returns recorded trace");
+        assert_eq!(t500.status_code, 500);
+        assert!(t500.error_msg.is_some());
+        let b500 = trace_rx.recv().await.expect("broadcast 500");
+        assert_eq!(b500.id, t500.id);
+
+        // D. Mid-stream SSE TCP reset -> Ok(trace) with partial text + stream error_msg.
+        let valid_stream = make_trace(
+            "t-stream",
+            "2026-12-27T15:00:00Z",
+            "ssereset",
+            "m",
+            false,
+            200,
+            json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]})
+                .to_string(),
+            "",
+            Vec::new(),
+        );
+        let tsse = state
+            .replay_trace(&valid_stream, Some("ssereset"), Some("m"))
+            .await
+            .expect("mid-stream reset returns partial trace");
+        assert_eq!(tsse.assembled_text, "partial");
+        assert!(
+            tsse.error_msg.is_some(),
+            "mid-stream TCP reset must record error_msg"
+        );
+        let bsse = trace_rx.recv().await.expect("broadcast sse");
+        assert_eq!(bsse.id, tsse.id);
+
+        // E. Non-streaming body TCP reset -> Err(UpstreamTransport) AND persists/broadcasts failed 502 trace.
+        let body_err = state
+            .replay_trace(&valid_non_stream, Some("bodyreset"), Some("m"))
+            .await;
+        assert!(
+            matches!(body_err, Err(LlmtapError::UpstreamTransport(_))),
+            "expected UpstreamTransport on truncated body, got {body_err:?}"
+        );
+        let bbody = trace_rx.recv().await.expect("broadcast body reset");
+        assert_eq!(bbody.status_code, 502);
+        assert_eq!(bbody.backend, "bodyreset");
+        assert!(bbody.error_msg.is_some());
+
+        // F. Connection refused -> Err(UpstreamTransport) AND persists/broadcasts failed 502 trace.
+        let dead_err = state
+            .replay_trace(&valid_non_stream, Some("dead"), Some("m"))
+            .await;
+        assert!(
+            matches!(dead_err, Err(LlmtapError::UpstreamTransport(_))),
+            "expected UpstreamTransport on closed port, got {dead_err:?}"
+        );
+        let bdead = trace_rx.recv().await.expect("broadcast dead");
+        assert_eq!(bdead.status_code, 502);
+        assert_eq!(bdead.backend, "dead");
+
+        // All 4 failed/error replays must be persisted in SQLite.
+        let stored = state
+            .storage()
+            .list_traces(TraceQuery {
+                limit: 20,
+                model: None,
+                tools_only: false,
+            })
+            .await
+            .expect("list stored");
+        assert_eq!(stored.len(), 4);
+
+        let _ = err500_task.await;
+        let _ = sse_reset_task.await;
+        let _ = body_reset_task.await;
     }
 }
