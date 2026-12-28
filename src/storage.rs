@@ -96,8 +96,10 @@ fn write_canonical_json(value: &Value, out: &mut String) {
             } else if let Some(u) = num.as_u64() {
                 out.push_str(&u.to_string());
             } else if let Some(f) = num.as_f64() {
-                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64
-                {
+                // `(1u64 << 63) as f64` is 2^63 (9223372036854775808.0), which is strictly greater
+                // than `i64::MAX`, so use `<` to avoid saturating 2^63 down to `i64::MAX`.
+                const TWO_POW_63: f64 = (1u64 << 63) as f64;
+                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < TWO_POW_63 {
                     let normalized = if f == 0.0 { 0i64 } else { f as i64 };
                     out.push_str(&normalized.to_string());
                 } else {
@@ -289,6 +291,10 @@ impl Default for TraceQuery {
     }
 }
 
+/// Process-wide monotonic microsecond clock shared across all `Storage` handles so concurrent
+/// handles never tie on timestamps within the same microsecond.
+static GLOBAL_LAST_TS_US: AtomicI64 = AtomicI64::new(0);
+
 /// Embedded SQLite WAL-mode persistence layer for request traces and deterministic cache entries.
 ///
 /// All blocking SQLite operations are executed inside `tokio::task::spawn_blocking` so Tokio
@@ -297,7 +303,6 @@ impl Default for TraceQuery {
 pub struct Storage {
     path: PathBuf,
     conn: Arc<Mutex<Connection>>,
-    last_ts_us: Arc<AtomicI64>,
 }
 
 impl Storage {
@@ -326,7 +331,6 @@ impl Storage {
         Ok(Self {
             path: path.to_path_buf(),
             conn: Arc::new(Mutex::new(conn)),
-            last_ts_us: Arc::new(AtomicI64::new(0)),
         })
     }
 
@@ -345,7 +349,7 @@ impl Storage {
     /// Returns a strictly monotonic UTC microsecond timestamp so rapid cache inserts/hits never
     /// tie on `last_hit_at`.
     pub fn next_timestamp_us(&self) -> i64 {
-        monotonic_timestamp_us(&self.last_ts_us)
+        monotonic_timestamp_us(&GLOBAL_LAST_TS_US)
     }
 
     async fn run_blocking<T, F>(&self, op: F) -> Result<T>
@@ -513,68 +517,76 @@ impl Storage {
 
     /// Looks up a cached entry by key, enforcing `ttl_secs` expiry and updating `last_hit_at` /
     /// `hit_count` atomically on a hit.
+    ///
+    /// Keeps cache misses lock-free (pure WAL `SELECT`), then atomically updates and returns the
+    /// live row via `UPDATE ... WHERE created_at > cutoff RETURNING ...` so rows concurrently
+    /// deleted, evicted, or expired between read and update never produce phantom cache hits.
     pub async fn cache_get(&self, cache_key: &str, ttl_secs: u64) -> Result<Option<CacheEntry>> {
         let key = cache_key.to_string();
-        let last_ts_us = Arc::clone(&self.last_ts_us);
         let ttl_us = secs_to_micros_clamped(ttl_secs);
 
         self.run_blocking(move |conn| {
-            let now_us = monotonic_timestamp_us(&last_ts_us);
-            let entry = conn
+            let created_at: Option<i64> = conn
                 .query_row(
-                    "SELECT cache_key, model, is_stream, response_headers_json, payload_blob,
-                            created_at, last_hit_at, hit_count
-                     FROM cache WHERE cache_key = ?1",
+                    "SELECT created_at FROM cache WHERE cache_key = ?1",
                     params![key],
-                    row_to_cache_entry,
+                    |row| row.get(0),
                 )
                 .optional()
                 .map_err(|err| LlmtapError::Storage(format!("failed to query cache: {err}")))?;
 
-            let Some(mut entry) = entry else {
+            let Some(created_at) = created_at else {
                 return Ok(None);
             };
 
-            if ttl_secs == 0 || now_us.saturating_sub(entry.created_at) >= ttl_us {
-                if ttl_secs == 0 {
-                    conn.execute(
-                        "DELETE FROM cache WHERE cache_key = ?1",
-                        params![entry.cache_key],
-                    )
-                } else {
-                    let expired_cutoff = now_us.saturating_sub(ttl_us);
-                    conn.execute(
-                        "DELETE FROM cache WHERE cache_key = ?1 AND created_at <= ?2",
-                        params![entry.cache_key, expired_cutoff],
-                    )
-                }
+            let now_us = monotonic_timestamp_us(&GLOBAL_LAST_TS_US);
+            if ttl_secs == 0 {
+                conn.execute("DELETE FROM cache WHERE cache_key = ?1", params![key])
+                    .map_err(|err| {
+                        LlmtapError::Storage(format!("failed to delete expired cache row: {err}"))
+                    })?;
+                return Ok(None);
+            }
+
+            let expired_cutoff = now_us.saturating_sub(ttl_us);
+            if created_at <= expired_cutoff {
+                conn.execute(
+                    "DELETE FROM cache WHERE cache_key = ?1 AND created_at <= ?2",
+                    params![key, expired_cutoff],
+                )
                 .map_err(|err| {
                     LlmtapError::Storage(format!("failed to delete expired cache row: {err}"))
                 })?;
                 return Ok(None);
             }
 
-            let updated: Option<(i64, i64)> = conn
+            let updated: Option<CacheEntry> = conn
                 .query_row(
                     "UPDATE cache
-                     SET last_hit_at = MAX(last_hit_at, ?1), hit_count = hit_count + 1
-                     WHERE cache_key = ?2
-                     RETURNING last_hit_at, hit_count",
-                    params![now_us, entry.cache_key],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                     SET last_hit_at = MAX(
+                             last_hit_at,
+                             ?1,
+                             COALESCE((SELECT MAX(last_hit_at) FROM cache), 0) + 1
+                         ),
+                         hit_count = hit_count + 1
+                     WHERE cache_key = ?2 AND created_at > ?3
+                     RETURNING cache_key, model, is_stream, response_headers_json, payload_blob,
+                               created_at, last_hit_at, hit_count",
+                    params![now_us, key, expired_cutoff],
+                    row_to_cache_entry,
                 )
                 .optional()
                 .map_err(|err| {
                     LlmtapError::Storage(format!("failed to update cache hit stats: {err}"))
                 })?;
-            if let Some((last_hit_at, hit_count_i64)) = updated {
-                entry.last_hit_at = last_hit_at;
-                entry.hit_count = u64::try_from(hit_count_i64).unwrap_or(0);
-            } else {
-                entry.last_hit_at = entry.last_hit_at.max(now_us);
-                entry.hit_count = entry.hit_count.saturating_add(1);
+
+            if updated.is_none() {
+                let _ = conn.execute(
+                    "DELETE FROM cache WHERE cache_key = ?1 AND created_at <= ?2",
+                    params![key, expired_cutoff],
+                );
             }
-            Ok(Some(entry))
+            Ok(updated)
         })
         .await
     }
@@ -584,7 +596,9 @@ impl Storage {
     ///
     /// Expired entries are purged before the upsert so a post-expiry write starts fresh with
     /// `hit_count = 0`, whereas concurrent stampede writes to an already-live entry preserve
-    /// accumulated `hit_count` and never move `last_hit_at` backwards.
+    /// accumulated `hit_count` and never move `last_hit_at` backwards. Timestamps are computed
+    /// *after* acquiring SQLite's `IMMEDIATE` write lock so a writer waiting on contention never
+    /// commits with a stale timestamp and self-evicts.
     #[allow(clippy::too_many_arguments)]
     pub async fn cache_put(
         &self,
@@ -599,15 +613,14 @@ impl Storage {
         if max_entries == 0 || ttl_secs == 0 {
             return Ok(());
         }
-        let last_ts_us = Arc::clone(&self.last_ts_us);
         let ttl_us = secs_to_micros_clamped(ttl_secs);
 
         self.run_blocking(move |conn| {
-            let now_us = monotonic_timestamp_us(&last_ts_us);
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| LlmtapError::Storage(format!("failed to begin cache tx: {err}")))?;
 
+            let now_us = monotonic_timestamp_us(&GLOBAL_LAST_TS_US);
             let expired_cutoff = now_us.saturating_sub(ttl_us);
             tx.execute(
                 "DELETE FROM cache WHERE created_at <= ?1",
@@ -615,11 +628,22 @@ impl Storage {
             )
             .map_err(|err| LlmtapError::Storage(format!("failed to purge expired cache: {err}")))?;
 
+            let max_last_hit: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(last_hit_at), 0) FROM cache",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|err| {
+                    LlmtapError::Storage(format!("failed to read max last_hit_at: {err}"))
+                })?;
+            let last_hit_us = now_us.max(max_last_hit.saturating_add(1));
+
             tx.execute(
                 "INSERT INTO cache (
                      cache_key, model, is_stream, response_headers_json, payload_blob,
                      created_at, last_hit_at, hit_count
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
                  ON CONFLICT(cache_key) DO UPDATE SET
                      model = excluded.model,
                      is_stream = excluded.is_stream,
@@ -634,6 +658,7 @@ impl Storage {
                     response_headers_json,
                     payload_blob,
                     now_us,
+                    last_hit_us,
                 ],
             )
             .map_err(|err| LlmtapError::Storage(format!("failed to insert cache entry: {err}")))?;
@@ -707,9 +732,8 @@ impl Storage {
     /// Deletes all cache entries (when `older_than_days` is `None`) or entries created at or before
     /// `now - older_than_days * 86_400s`. Returns the number of deleted entries.
     pub async fn cache_clear(&self, older_than_days: Option<u64>) -> Result<u64> {
-        let last_ts_us = Arc::clone(&self.last_ts_us);
         self.run_blocking(move |conn| {
-            let now_us = monotonic_timestamp_us(&last_ts_us);
+            let now_us = monotonic_timestamp_us(&GLOBAL_LAST_TS_US);
             let deleted = match older_than_days {
                 None => conn.execute("DELETE FROM cache", []),
                 Some(days) => {
@@ -1461,6 +1485,134 @@ mod tests {
         assert_eq!(
             stats_post_expiry.total_hits, 0,
             "re-inserting after TTL expiry must start fresh with hit_count = 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_get_never_returns_phantom_hit_when_deleted_between_select_and_update() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("phantom_hit.db");
+        let reader = Storage::open(&db_path).await.expect("open reader");
+        let writer = Storage::open(&db_path).await.expect("open writer");
+
+        writer
+            .cache_put(
+                "k-delete-race".into(),
+                "m1".into(),
+                false,
+                "{}".into(),
+                b"v1".to_vec(),
+                10,
+                3600,
+            )
+            .await
+            .expect("seed");
+
+        // Hold an IMMEDIATE write transaction deleting `k-delete-race` while WAL reader `SELECT`
+        // still sees the pre-commit snapshot, then commit so reader's `UPDATE` runs after delete.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let writer_task = tokio::spawn(async move {
+            writer
+                .run_blocking(move |conn| {
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+                    tx.execute("DELETE FROM cache WHERE cache_key = 'k-delete-race'", [])
+                        .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+                    let _ = locked_tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    tx.commit()
+                        .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+                    Ok(())
+                })
+                .await
+                .expect("writer tx commits");
+        });
+
+        locked_rx.await.expect("writer acquired write lock");
+        let res = reader
+            .cache_get("k-delete-race", 3600)
+            .await
+            .expect("cache_get ok");
+        writer_task.await.expect("writer join");
+
+        assert!(
+            res.is_none(),
+            "cache_get must return None (MISS) when row was concurrently deleted before UPDATE, got {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_put_computes_timestamp_after_lock_so_writer_never_self_evicts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("self_evict.db");
+        let conn_a = Storage::open(&db_path).await.expect("open conn_a");
+        let conn_b = Storage::open(&db_path).await.expect("open conn_b");
+
+        // Hold an IMMEDIATE write transaction on conn_b, wait 60ms so conn_a enters cache_put
+        // and blocks on BEGIN IMMEDIATE, then insert `k-older` with a fresh timestamp and commit.
+        // Because conn_a commits AFTER conn_b with max_entries=1, `k-newer` MUST win and NOT
+        // self-evict due to a stale pre-lock timestamp.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let conn_b_task = tokio::spawn(async move {
+            conn_b
+                .run_blocking(move |conn| {
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+                    let _ = locked_tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    let ts_b = current_unix_micros();
+                    tx.execute(
+                        "INSERT INTO cache (
+                             cache_key, model, is_stream, response_headers_json, payload_blob,
+                             created_at, last_hit_at, hit_count
+                         ) VALUES ('k-older', 'm1', 0, '{}', X'01', ?1, ?1, 0)",
+                        params![ts_b],
+                    )
+                    .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+                    tx.commit()
+                        .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+                    Ok(())
+                })
+                .await
+                .expect("conn_b commit");
+        });
+
+        locked_rx.await.expect("conn_b holds write lock");
+        conn_a
+            .cache_put(
+                "k-newer".into(),
+                "m1".into(),
+                false,
+                "{}".into(),
+                b"new".to_vec(),
+                1,
+                3600,
+            )
+            .await
+            .expect("conn_a put succeeds");
+        conn_b_task.await.expect("conn_b join");
+
+        let newer = conn_a
+            .cache_get("k-newer", 3600)
+            .await
+            .expect("get k-newer");
+        assert!(
+            newer.is_some(),
+            "later-committing cache_put must not evict its own freshly written key due to stale pre-lock timestamp"
+        );
+    }
+
+    #[test]
+    fn canonical_json_does_not_collide_at_i64_max_f64_boundary() {
+        let max_i64: Value = serde_json::from_str("9223372036854775807").expect("i64 max");
+        let two_pow_63_float: Value =
+            serde_json::from_str("9223372036854775808.0").expect("2^63 float");
+        assert_ne!(
+            canonical_json_string(&max_i64),
+            canonical_json_string(&two_pow_63_float),
+            "2^63 float must not saturate to i64::MAX in canonical JSON"
         );
     }
 }
