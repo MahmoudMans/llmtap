@@ -1,10 +1,22 @@
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
+use chrono::Utc;
+use reqwest::header;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::error::{LlmtapError, Result};
+use crate::router::{compute_prompt_bytes, join_url};
+use crate::sse::{
+    compute_percentile, estimate_tokens_from_bytes, extract_non_streaming_tool_calls,
+    select_primary_choice, AssembledToolCall, SseCollector,
+};
+use crate::storage::HEADER_CACHE_BYPASS;
+
+const BENCH_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+const BENCH_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Single benchmark case loaded from a JSONL prompt suite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -200,6 +212,560 @@ pub fn parse_targets(specs: &[String]) -> Result<Vec<BenchTarget>> {
     Ok(targets)
 }
 
+/// Validates that `text` is valid JSON, optionally wrapped in a single Markdown code fence.
+pub fn validate_json_output(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if serde_json::from_str::<Value>(trimmed).is_ok() {
+        return true;
+    }
+    if let Some(inner) = strip_markdown_code_fence(trimmed) {
+        return serde_json::from_str::<Value>(inner).is_ok();
+    }
+    false
+}
+
+fn strip_markdown_code_fence(text: &str) -> Option<&str> {
+    let without_open = text.strip_prefix("```")?;
+    let after_lang = without_open.find('\n')?;
+    let lang = without_open[..after_lang].trim();
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("json") {
+        return None;
+    }
+    let body = &without_open[after_lang + 1..];
+    let inner = body.strip_suffix("```")?.trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
+/// Returns `true` iff at least one reassembled tool call matches `expected_tool` with valid JSON
+/// arguments.
+pub fn validate_tool_call(tool_calls: &[AssembledToolCall], expected_tool: &str) -> bool {
+    tool_calls
+        .iter()
+        .any(|tc| tc.function.name == expected_tool && tc.arguments_valid_json)
+}
+
+/// Measurements captured for a single benchmark iteration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchRunResult {
+    pub run_index: usize,
+    pub ttft_ms: Option<f64>,
+    pub total_ms: f64,
+    pub tok_per_sec: Option<f64>,
+    pub completion_chars: usize,
+    pub completion_tokens: u64,
+    pub assembled_text: String,
+    pub tool_calls: Vec<AssembledToolCall>,
+    pub json_valid: Option<bool>,
+    pub tool_matched: Option<bool>,
+    pub error: Option<String>,
+}
+
+/// Aggregated metrics and representative output for one `(prompt, target)` pair.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptTargetResult {
+    pub target_name: String,
+    pub model: String,
+    pub median_ttft_ms: Option<f64>,
+    pub p95_ttft_ms: Option<f64>,
+    pub median_tok_per_sec: Option<f64>,
+    pub median_total_ms: Option<f64>,
+    pub avg_completion_chars: f64,
+    pub avg_completion_tokens: f64,
+    pub json_pass_rate: Option<f64>,
+    pub tool_pass_rate: Option<f64>,
+    pub sample_output: String,
+    pub sample_tool_calls: Vec<AssembledToolCall>,
+    pub runs: Vec<BenchRunResult>,
+}
+
+/// Side-by-side results for a single prompt across all benchmark targets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptComparison {
+    pub prompt_id: String,
+    pub prompt_preview: String,
+    pub expect_json: bool,
+    pub expect_tool: Option<String>,
+    pub results: Vec<PromptTargetResult>,
+}
+
+/// Aggregate benchmark metrics across all prompts and runs for a single target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TargetSummary {
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub total_runs: usize,
+    pub successful_runs: usize,
+    pub failed_runs: usize,
+    pub median_ttft_ms: Option<f64>,
+    pub p95_ttft_ms: Option<f64>,
+    pub median_tok_per_sec: Option<f64>,
+    pub median_total_ms: Option<f64>,
+    pub avg_completion_chars: f64,
+    pub avg_completion_tokens: f64,
+    pub json_checks_passed: usize,
+    pub json_checks_total: usize,
+    pub json_pass_rate: Option<f64>,
+    pub tool_checks_passed: usize,
+    pub tool_checks_total: usize,
+    pub tool_pass_rate: Option<f64>,
+}
+
+/// Complete A/B benchmark report serialized to `--out-json` and rendered to `--out-md`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchReport {
+    pub generated_at: String,
+    pub prompts_source: String,
+    pub warmup: usize,
+    pub runs_per_prompt: usize,
+    pub targets: Vec<TargetSummary>,
+    pub prompts: Vec<PromptComparison>,
+}
+
+fn build_request_payload(prompt: &BenchPrompt, model: &str) -> Value {
+    let mut obj = Map::new();
+    obj.insert("model".to_string(), Value::String(model.to_string()));
+    obj.insert(
+        "messages".to_string(),
+        Value::Array(prompt.build_chat_messages()),
+    );
+    obj.insert("stream".to_string(), Value::Bool(true));
+    obj.insert(
+        "stream_options".to_string(),
+        json!({ "include_usage": true }),
+    );
+    if let Some(ref tools) = prompt.tools {
+        obj.insert("tools".to_string(), Value::Array(tools.clone()));
+    }
+    if let Some(temp) = prompt.temperature {
+        if let Some(num) = serde_json::Number::from_f64(temp) {
+            obj.insert("temperature".to_string(), Value::Number(num));
+        }
+    }
+    if let Some(max_tokens) = prompt.max_tokens {
+        obj.insert("max_tokens".to_string(), Value::from(max_tokens));
+    }
+    Value::Object(obj)
+}
+
+async fn run_single_iteration(
+    client: &reqwest::Client,
+    target: &BenchTarget,
+    prompt: &BenchPrompt,
+    run_index: usize,
+) -> BenchRunResult {
+    let url = join_url(&target.base_url, "/v1/chat/completions");
+    let payload = build_request_payload(prompt, &target.model);
+    let prompt_bytes = compute_prompt_bytes(&payload);
+    let req_start = Instant::now();
+
+    let send_res = tokio::time::timeout(
+        BENCH_HEADER_TIMEOUT,
+        client
+            .post(&url)
+            .header(HEADER_CACHE_BYPASS, "1")
+            .json(&payload)
+            .send(),
+    )
+    .await;
+
+    let mut resp = match send_res {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            return failed_run(
+                run_index,
+                req_start.elapsed().as_secs_f64() * 1000.0,
+                prompt,
+                format!("request failed: {err}"),
+            );
+        }
+        Err(_) => {
+            return failed_run(
+                run_index,
+                req_start.elapsed().as_secs_f64() * 1000.0,
+                prompt,
+                "timed out waiting for response headers".to_string(),
+            );
+        }
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return failed_run(
+            run_index,
+            req_start.elapsed().as_secs_f64() * 1000.0,
+            prompt,
+            format!("HTTP {}: {}", status.as_u16(), body.trim()),
+        );
+    }
+
+    let is_json = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
+
+    let (ttft_ms, total_ms, tok_per_sec, completion_tokens, assembled_text, tool_calls) = if is_json
+    {
+        let bytes = match tokio::time::timeout(BENCH_CHUNK_TIMEOUT, resp.bytes()).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(err)) => {
+                return failed_run(
+                    run_index,
+                    req_start.elapsed().as_secs_f64() * 1000.0,
+                    prompt,
+                    format!("body read error: {err}"),
+                );
+            }
+            Err(_) => {
+                return failed_run(
+                    run_index,
+                    req_start.elapsed().as_secs_f64() * 1000.0,
+                    prompt,
+                    "body read timeout".to_string(),
+                );
+            }
+        };
+        let elapsed_ms = req_start.elapsed().as_secs_f64() * 1000.0;
+        let parsed: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                return failed_run(
+                    run_index,
+                    elapsed_ms,
+                    prompt,
+                    format!("invalid JSON response: {err}"),
+                );
+            }
+        };
+        let choice = select_primary_choice(&parsed);
+        let text = choice
+            .and_then(|c| {
+                c.pointer("/message/content")
+                    .and_then(Value::as_str)
+                    .or_else(|| c.get("text").and_then(Value::as_str))
+            })
+            .unwrap_or("")
+            .to_string();
+        let tcs = extract_non_streaming_tool_calls(&parsed);
+        let tc_bytes: usize = tcs
+            .iter()
+            .map(|tc| tc.function.name.len() + tc.function.arguments.len())
+            .sum();
+        let completion_tokens = parsed
+            .pointer("/usage/completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| estimate_tokens_from_bytes(text.len() + tc_bytes));
+        let tps = if completion_tokens > 0 && elapsed_ms > 0.0 {
+            let rate = completion_tokens as f64 / (elapsed_ms / 1000.0);
+            rate.is_finite().then_some(rate)
+        } else {
+            None
+        };
+        (
+            Some(elapsed_ms),
+            elapsed_ms,
+            tps,
+            completion_tokens,
+            text,
+            tcs,
+        )
+    } else {
+        let mut collector = SseCollector::new(req_start, prompt_bytes);
+        loop {
+            match tokio::time::timeout(BENCH_CHUNK_TIMEOUT, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    if !chunk.is_empty() {
+                        collector.push_chunk(&chunk);
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(err)) => {
+                    return failed_run(
+                        run_index,
+                        req_start.elapsed().as_secs_f64() * 1000.0,
+                        prompt,
+                        format!("stream read error: {err}"),
+                    );
+                }
+                Err(_) => {
+                    return failed_run(
+                        run_index,
+                        req_start.elapsed().as_secs_f64() * 1000.0,
+                        prompt,
+                        "stream chunk timeout".to_string(),
+                    );
+                }
+            }
+        }
+        let summary = collector.finish();
+        (
+            summary.ttft_ms,
+            summary.total_ms,
+            summary.tok_per_sec,
+            summary.completion_tokens,
+            summary.assembled_text,
+            summary.tool_calls,
+        )
+    };
+
+    let completion_chars = if !assembled_text.is_empty() {
+        assembled_text.chars().count()
+    } else {
+        tool_calls
+            .iter()
+            .map(|tc| tc.function.name.chars().count() + tc.function.arguments.chars().count())
+            .sum()
+    };
+
+    let json_valid = prompt
+        .expect_json
+        .then(|| validate_json_output(&assembled_text));
+    let tool_matched = prompt
+        .expect_tool
+        .as_deref()
+        .map(|expected| validate_tool_call(&tool_calls, expected));
+
+    BenchRunResult {
+        run_index,
+        ttft_ms,
+        total_ms,
+        tok_per_sec,
+        completion_chars,
+        completion_tokens,
+        assembled_text,
+        tool_calls,
+        json_valid,
+        tool_matched,
+        error: None,
+    }
+}
+
+fn failed_run(
+    run_index: usize,
+    total_ms: f64,
+    prompt: &BenchPrompt,
+    error: String,
+) -> BenchRunResult {
+    BenchRunResult {
+        run_index,
+        ttft_ms: None,
+        total_ms,
+        tok_per_sec: None,
+        completion_chars: 0,
+        completion_tokens: 0,
+        assembled_text: String::new(),
+        tool_calls: Vec::new(),
+        json_valid: prompt.expect_json.then_some(false),
+        tool_matched: prompt.expect_tool.as_ref().map(|_| false),
+        error: Some(error),
+    }
+}
+
+fn pass_rate(checks: &[bool]) -> Option<f64> {
+    if checks.is_empty() {
+        None
+    } else {
+        let passed = checks.iter().filter(|&&ok| ok).count();
+        Some(passed as f64 / checks.len() as f64)
+    }
+}
+
+fn aggregate_prompt_target(target: &BenchTarget, runs: Vec<BenchRunResult>) -> PromptTargetResult {
+    let ok_runs: Vec<&BenchRunResult> = runs.iter().filter(|r| r.error.is_none()).collect();
+    let ttfts: Vec<f64> = ok_runs.iter().filter_map(|r| r.ttft_ms).collect();
+    let tps: Vec<f64> = ok_runs.iter().filter_map(|r| r.tok_per_sec).collect();
+    let totals: Vec<f64> = ok_runs.iter().map(|r| r.total_ms).collect();
+
+    let avg_completion_chars = if ok_runs.is_empty() {
+        0.0
+    } else {
+        ok_runs
+            .iter()
+            .map(|r| r.completion_chars as f64)
+            .sum::<f64>()
+            / ok_runs.len() as f64
+    };
+    let avg_completion_tokens = if ok_runs.is_empty() {
+        0.0
+    } else {
+        ok_runs
+            .iter()
+            .map(|r| r.completion_tokens as f64)
+            .sum::<f64>()
+            / ok_runs.len() as f64
+    };
+
+    let json_checks: Vec<bool> = runs.iter().filter_map(|r| r.json_valid).collect();
+    let tool_checks: Vec<bool> = runs.iter().filter_map(|r| r.tool_matched).collect();
+
+    let sample = ok_runs.first().copied().or_else(|| runs.first());
+    let sample_output = match sample {
+        Some(r) if r.error.is_none() => r.assembled_text.clone(),
+        Some(r) => format!("ERROR: {}", r.error.as_deref().unwrap_or("unknown")),
+        None => String::new(),
+    };
+    let sample_tool_calls = sample.map(|r| r.tool_calls.clone()).unwrap_or_default();
+
+    PromptTargetResult {
+        target_name: target.name.clone(),
+        model: target.model.clone(),
+        median_ttft_ms: compute_percentile(&ttfts, 0.50),
+        p95_ttft_ms: compute_percentile(&ttfts, 0.95),
+        median_tok_per_sec: compute_percentile(&tps, 0.50),
+        median_total_ms: compute_percentile(&totals, 0.50),
+        avg_completion_chars,
+        avg_completion_tokens,
+        json_pass_rate: pass_rate(&json_checks),
+        tool_pass_rate: pass_rate(&tool_checks),
+        sample_output,
+        sample_tool_calls,
+        runs,
+    }
+}
+
+fn aggregate_target_summary(target: &BenchTarget, all_runs: &[&BenchRunResult]) -> TargetSummary {
+    let ok_runs: Vec<&BenchRunResult> = all_runs
+        .iter()
+        .copied()
+        .filter(|r| r.error.is_none())
+        .collect();
+    let ttfts: Vec<f64> = ok_runs.iter().filter_map(|r| r.ttft_ms).collect();
+    let tps: Vec<f64> = ok_runs.iter().filter_map(|r| r.tok_per_sec).collect();
+    let totals: Vec<f64> = ok_runs.iter().map(|r| r.total_ms).collect();
+
+    let avg_completion_chars = if ok_runs.is_empty() {
+        0.0
+    } else {
+        ok_runs
+            .iter()
+            .map(|r| r.completion_chars as f64)
+            .sum::<f64>()
+            / ok_runs.len() as f64
+    };
+    let avg_completion_tokens = if ok_runs.is_empty() {
+        0.0
+    } else {
+        ok_runs
+            .iter()
+            .map(|r| r.completion_tokens as f64)
+            .sum::<f64>()
+            / ok_runs.len() as f64
+    };
+
+    let json_checks: Vec<bool> = all_runs.iter().filter_map(|r| r.json_valid).collect();
+    let json_checks_passed = json_checks.iter().filter(|&&ok| ok).count();
+    let tool_checks: Vec<bool> = all_runs.iter().filter_map(|r| r.tool_matched).collect();
+    let tool_checks_passed = tool_checks.iter().filter(|&&ok| ok).count();
+
+    TargetSummary {
+        name: target.name.clone(),
+        base_url: target.base_url.clone(),
+        model: target.model.clone(),
+        total_runs: all_runs.len(),
+        successful_runs: ok_runs.len(),
+        failed_runs: all_runs.len().saturating_sub(ok_runs.len()),
+        median_ttft_ms: compute_percentile(&ttfts, 0.50),
+        p95_ttft_ms: compute_percentile(&ttfts, 0.95),
+        median_tok_per_sec: compute_percentile(&tps, 0.50),
+        median_total_ms: compute_percentile(&totals, 0.50),
+        avg_completion_chars,
+        avg_completion_tokens,
+        json_checks_passed,
+        json_checks_total: json_checks.len(),
+        json_pass_rate: pass_rate(&json_checks),
+        tool_checks_passed,
+        tool_checks_total: tool_checks.len(),
+        tool_pass_rate: pass_rate(&tool_checks),
+    }
+}
+
+/// Runs warmup and measured streaming benchmark iterations across all targets and prompts.
+pub async fn execute_benchmark(
+    prompts: &[BenchPrompt],
+    targets: &[BenchTarget],
+    warmup: usize,
+    runs: usize,
+    prompts_source: String,
+) -> Result<BenchReport> {
+    if runs == 0 {
+        return Err(LlmtapError::BadRequest(
+            "--runs must be at least 1".to_string(),
+        ));
+    }
+    if targets.len() < 2 {
+        return Err(LlmtapError::BadRequest(
+            "benchmark requires at least 2 targets".to_string(),
+        ));
+    }
+    if prompts.is_empty() {
+        return Err(LlmtapError::BadRequest(
+            "prompts suite must not be empty".to_string(),
+        ));
+    }
+
+    let client = reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let mut matrix: Vec<Vec<PromptTargetResult>> = prompts
+        .iter()
+        .map(|_| Vec::with_capacity(targets.len()))
+        .collect();
+
+    for target in targets {
+        for (p_idx, prompt) in prompts.iter().enumerate() {
+            for _ in 0..warmup {
+                let _ = run_single_iteration(&client, target, prompt, 0).await;
+            }
+            let mut prompt_runs = Vec::with_capacity(runs);
+            for run_idx in 1..=runs {
+                prompt_runs.push(run_single_iteration(&client, target, prompt, run_idx).await);
+            }
+            matrix[p_idx].push(aggregate_prompt_target(target, prompt_runs));
+        }
+    }
+
+    let mut summaries = Vec::with_capacity(targets.len());
+    for (t_idx, target) in targets.iter().enumerate() {
+        let mut all_runs = Vec::new();
+        for prompt_results in &matrix {
+            if let Some(res) = prompt_results.get(t_idx) {
+                for run in &res.runs {
+                    all_runs.push(run);
+                }
+            }
+        }
+        summaries.push(aggregate_target_summary(target, &all_runs));
+    }
+
+    let comparisons: Vec<PromptComparison> = prompts
+        .iter()
+        .zip(matrix)
+        .map(|(prompt, results)| PromptComparison {
+            prompt_id: prompt.id.clone(),
+            prompt_preview: prompt.display_prompt(),
+            expect_json: prompt.expect_json,
+            expect_tool: prompt.expect_tool.clone(),
+            results,
+        })
+        .collect();
+
+    Ok(BenchReport {
+        generated_at: Utc::now().to_rfc3339(),
+        prompts_source,
+        warmup,
+        runs_per_prompt: runs,
+        targets: summaries,
+        prompts: comparisons,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +844,90 @@ mod tests {
             .expect_err("dup name")
             .to_string()
             .contains("duplicate"));
+    }
+
+    #[test]
+    fn validates_json_and_tool_call_outputs() {
+        assert!(validate_json_output(r#"{"name":"Ada","age":36}"#));
+        assert!(validate_json_output("```json\n{\"ok\":true}\n```"));
+        assert!(validate_json_output("```\n[1,2,3]\n```"));
+        assert!(!validate_json_output(""));
+        assert!(!validate_json_output("Sure, here is plain prose."));
+        assert!(!validate_json_output("```python\n{\"ok\":true}\n```"));
+
+        let valid_tc = AssembledToolCall::from_parts(
+            0,
+            "c1".to_string(),
+            "function".to_string(),
+            "get_weather".to_string(),
+            r#"{"city":"Tunis"}"#.to_string(),
+        );
+        let invalid_args_tc = AssembledToolCall::from_parts(
+            0,
+            "c2".to_string(),
+            "function".to_string(),
+            "get_weather".to_string(),
+            "{broken".to_string(),
+        );
+
+        assert!(validate_tool_call(
+            std::slice::from_ref(&valid_tc),
+            "get_weather"
+        ));
+        assert!(!validate_tool_call(&[valid_tc], "calculate"));
+        assert!(!validate_tool_call(&[invalid_args_tc], "get_weather"));
+    }
+
+    #[test]
+    fn aggregates_percentiles_and_pass_rates_accurately() {
+        let target = BenchTarget {
+            name: "fast".to_string(),
+            base_url: "http://127.0.0.1:11435".to_string(),
+            model: "mock-fast".to_string(),
+        };
+        let runs = [
+            BenchRunResult {
+                run_index: 1,
+                ttft_ms: Some(50.0),
+                total_ms: 200.0,
+                tok_per_sec: Some(60.0),
+                completion_chars: 40,
+                completion_tokens: 10,
+                assembled_text: r#"{"ok":true}"#.to_string(),
+                tool_calls: Vec::new(),
+                json_valid: Some(true),
+                tool_matched: None,
+                error: None,
+            },
+            BenchRunResult {
+                run_index: 2,
+                ttft_ms: Some(100.0),
+                total_ms: 300.0,
+                tok_per_sec: Some(40.0),
+                completion_chars: 60,
+                completion_tokens: 20,
+                assembled_text: "not json".to_string(),
+                tool_calls: Vec::new(),
+                json_valid: Some(false),
+                tool_matched: None,
+                error: None,
+            },
+        ];
+
+        let refs: Vec<&BenchRunResult> = runs.iter().collect();
+        let summary = aggregate_target_summary(&target, &refs);
+        assert_eq!(summary.total_runs, 2);
+        assert_eq!(summary.successful_runs, 2);
+        assert_eq!(summary.failed_runs, 0);
+        assert!((summary.median_ttft_ms.expect("p50") - 75.0).abs() < 1e-6);
+        assert!((summary.p95_ttft_ms.expect("p95") - 97.5).abs() < 1e-6);
+        assert!((summary.median_tok_per_sec.expect("tps") - 50.0).abs() < 1e-6);
+        assert!((summary.median_total_ms.expect("total") - 250.0).abs() < 1e-6);
+        assert!((summary.avg_completion_chars - 50.0).abs() < 1e-6);
+        assert!((summary.avg_completion_tokens - 15.0).abs() < 1e-6);
+        assert_eq!(summary.json_checks_passed, 1);
+        assert_eq!(summary.json_checks_total, 2);
+        assert_eq!(summary.json_pass_rate, Some(0.5));
+        assert_eq!(summary.tool_pass_rate, None);
     }
 }
