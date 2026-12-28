@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use assert_cmd::Command;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -11,11 +12,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::stream;
-use llmtap::config::ServerConfig;
+use llmtap::config::{validate_bind_addr, ServerConfig};
 use llmtap::{
-    format_trace_detail, format_traces_table, spawn_mock_server, spawn_proxy_server_with_state,
-    AssembledToolCall, BackendConfig, CacheConfig, CacheMode, Config, HealthStatus,
-    MockServerConfig, RouteConfig, RouteTarget, Storage, StoredTrace, TraceQuery,
+    format_trace_detail, format_traces_table, spawn_mock_server, spawn_proxy_server,
+    spawn_proxy_server_with_state, AssembledToolCall, BackendConfig, CacheConfig, CacheMode,
+    Config, HealthStatus, LlmtapError, MockServerConfig, RouteConfig, RouteTarget, Storage,
+    StoredTrace, TraceQuery,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1511,4 +1513,709 @@ async fn malformed_inputs_invalid_json_missing_model_empty_messages_huge_prompt_
     let _ = h_handle.await;
     let _ = bt_tx.send(());
     let _ = bt_handle.await;
+}
+
+#[tokio::test]
+async fn chunk_boundary_torture_mid_utf8_crlf_comments_empty_data_and_missing_eof_newline() {
+    // Stream 1: BOM + comments + empty data lines + CRLF + 4-byte emoji + 2-byte Arabic + 3-byte CJK
+    // + multiline JSON data event + `data: [DONE]` WITHOUT trailing newline before EOF.
+    let stream_1_payload = concat!(
+        "\u{FEFF}",
+        ": keep-alive initial\r\n",
+        "\r\n",
+        "data:\r\n",
+        "data:   \r\n",
+        "data: {\"id\":\"cb-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"🚀🌍🔥 \"}}]}\r\n",
+        ": keep-alive mid\r\n",
+        "\r\n",
+        "data: {\"id\":\"cb-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"مرحبا بالعالم \"}}]}\r\n\r\n",
+        "data:\n",
+        "data: {\r\n",
+        ": comment inside multiline\r\n",
+        "data:   \"id\": \"cb-1\",\r\n",
+        "data:   \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"日本語テスト\"}}]\r\n",
+        "data: }\r\n",
+        "\r\n",
+        "data: [DONE]"
+    );
+
+    // Stream 2: Missing trailing newline AND missing [DONE] before EOF, split 1 byte at a time.
+    let stream_2_payload = concat!(
+        ": ping\r\n",
+        "data: {\"id\":\"cb-2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"الأولى \"}}]}\r\n\r\n",
+        "data: {\"id\":\"cb-2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"最後🎉\"}}]}"
+    );
+
+    let req_num = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind raw tcp");
+    let addr = listener.local_addr().expect("addr");
+
+    let req_num_bg = Arc::clone(&req_num);
+    let tcp_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let req_num = Arc::clone(&req_num_bg);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.starts_with("GET /health ") {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}",
+                        )
+                        .await;
+                    return;
+                }
+
+                let idx = req_num.fetch_add(1, Ordering::SeqCst);
+                let (raw, split_size) = match idx {
+                    0 => (stream_1_payload.as_bytes(), 1usize),
+                    1 => (stream_1_payload.as_bytes(), 2usize),
+                    2 => (stream_1_payload.as_bytes(), 3usize),
+                    _ => (stream_2_payload.as_bytes(), 1usize),
+                };
+
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(headers.as_bytes()).await;
+
+                for slice in raw.chunks(split_size) {
+                    let header_line = format!("{:x}\r\n", slice.len());
+                    if socket.write_all(header_line.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if socket.write_all(slice).await.is_err() {
+                        return;
+                    }
+                    if socket.write_all(b"\r\n").await.is_err() {
+                        return;
+                    }
+                }
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (proxy, state) = spawn_proxy_server_with_state(single_backend_config(
+        format!("http://{addr}"),
+        dir.path().join("chunk_torture.db"),
+        CacheMode::Off,
+        64,
+        3600,
+    ))
+    .await
+    .expect("proxy starts");
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", proxy.base_url());
+
+    for split_case in 0..3usize {
+        let resp = client
+            .post(&url)
+            .json(&json!({
+                "model": "fast",
+                "stream": true,
+                "messages": [{"role": "user", "content": format!("torture-{split_case}")}]
+            }))
+            .send()
+            .await
+            .expect("send torture");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let trace_id = resp
+            .headers()
+            .get("x-llmtap-trace-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("trace id")
+            .to_string();
+        let bytes = resp.bytes().await.expect("read body");
+        assert_eq!(
+            bytes.as_ref(),
+            stream_1_payload.as_bytes(),
+            "proxy must forward verbatim SSE bytes for split case {split_case}"
+        );
+
+        let trace = state.find_trace(&trace_id).expect("trace committed");
+        assert_eq!(
+            trace.assembled_text, "🚀🌍🔥 مرحبا بالعالم 日本語テスト",
+            "UTF-8 text corrupted in split case {split_case}"
+        );
+        assert!(!trace.assembled_text.contains('\u{FFFD}'));
+        assert!(
+            trace.saw_done,
+            "data: [DONE] at EOF without newline must set saw_done"
+        );
+        assert_eq!(trace.malformed_sse_chunks, 0);
+        assert!(trace.error_msg.is_none());
+
+        let stored = state
+            .storage()
+            .get_trace(&trace_id)
+            .await
+            .expect("db get")
+            .expect("stored");
+        assert_eq!(stored.assembled_text, "🚀🌍🔥 مرحبا بالعالم 日本語テスト");
+    }
+
+    // Stream 2: Missing trailing newline AND missing [DONE] before EOF.
+    let resp2 = client
+        .post(&url)
+        .json(&json!({
+            "model": "fast",
+            "stream": true,
+            "messages": [{"role": "user", "content": "eof-no-newline"}]
+        }))
+        .send()
+        .await
+        .expect("send stream 2");
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let trace_id_2 = resp2
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id 2")
+        .to_string();
+    let bytes2 = resp2.bytes().await.expect("body 2");
+    assert_eq!(bytes2.as_ref(), stream_2_payload.as_bytes());
+
+    let trace2 = state.find_trace(&trace_id_2).expect("trace 2 committed");
+    assert_eq!(trace2.assembled_text, "الأولى 最後🎉");
+    assert!(!trace2.saw_done);
+    assert_eq!(trace2.malformed_sse_chunks, 0);
+    assert!(trace2.error_msg.is_none());
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    tcp_task.abort();
+}
+
+#[tokio::test]
+async fn cache_edge_cases_stream_model_backend_endpoint_isolation_lru_max_2_and_ttl_1s() {
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+
+    let spawn_tagged_backend = |tag: &'static str, hits: Arc<AtomicUsize>| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = Router::new()
+            .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+            .route(
+                "/v1/completions",
+                post(
+                    move |State(counter): State<Arc<AtomicUsize>>, Json(req): Json<Value>| async move {
+                        let call = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        let model = req
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string();
+                        Json(json!({
+                            "id": format!("cmpl-{tag}-{call}"),
+                            "object": "text_completion",
+                            "model": model,
+                            "choices": [{"text": format!("cmpl|{tag}|{model}|call#{call}"), "index": 0, "finish_reason": "stop"}]
+                        }))
+                        .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(
+                    move |State(counter): State<Arc<AtomicUsize>>, Json(req): Json<Value>| async move {
+                        let call = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        let model = req
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let prompt = req
+                            .pointer("/messages/0/content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let is_stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                        let reply = format!("{tag}|{model}|{prompt}|call#{call}");
+                        if is_stream {
+                            let chunks = vec![
+                                Ok::<Bytes, std::io::Error>(Bytes::from(format!(
+                                    "data: {}\n\n",
+                                    json!({
+                                        "id": format!("s-{tag}-{call}"),
+                                        "model": model,
+                                        "choices": [{"index": 0, "delta": {"content": reply}}]
+                                    })
+                                ))),
+                                Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: [DONE]\n\n")),
+                            ];
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                                .body(Body::from_stream(stream::iter(chunks)))
+                                .expect("sse")
+                        } else {
+                            Json(json!({
+                                "id": format!("ns-{tag}-{call}"),
+                                "object": "chat.completion",
+                                "model": model,
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": reply},
+                                    "finish_reason": "stop"
+                                }]
+                            }))
+                            .into_response()
+                        }
+                    },
+                ),
+            )
+            .with_state(hits);
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        (addr, tx, handle)
+    };
+
+    let (addr_a, tx_a, h_a) = spawn_tagged_backend("backendA", Arc::clone(&hits_a)).await;
+    let (addr_b, tx_b, h_b) = spawn_tagged_backend("backendB", Arc::clone(&hits_b)).await;
+
+    // Part 1: Stream vs non-stream isolation, model isolation, backend isolation, and endpoint isolation.
+    let dir1 = tempfile::tempdir().expect("dir1");
+    let cfg1 = make_config(
+        vec![
+            BackendConfig {
+                name: "ba".to_string(),
+                base_url: format!("http://{addr_a}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+            BackendConfig {
+                name: "bb".to_string(),
+                base_url: format!("http://{addr_b}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+        ],
+        vec![
+            RouteConfig {
+                alias: "route-a-m1".to_string(),
+                primary: Some(RouteTarget {
+                    backend: "ba".to_string(),
+                    model: "same-model".to_string(),
+                }),
+                fallback: Vec::new(),
+                max_prompt_chars: None,
+                short_target: None,
+                long_target: None,
+            },
+            RouteConfig {
+                alias: "route-a-m2".to_string(),
+                primary: Some(RouteTarget {
+                    backend: "ba".to_string(),
+                    model: "other-model".to_string(),
+                }),
+                fallback: Vec::new(),
+                max_prompt_chars: None,
+                short_target: None,
+                long_target: None,
+            },
+            RouteConfig {
+                alias: "route-b-m1".to_string(),
+                primary: Some(RouteTarget {
+                    backend: "bb".to_string(),
+                    model: "same-model".to_string(),
+                }),
+                fallback: Vec::new(),
+                max_prompt_chars: None,
+                short_target: None,
+                long_target: None,
+            },
+        ],
+        dir1.path().join("iso.db"),
+        CacheMode::Deterministic,
+        32,
+        3600,
+    );
+
+    let (proxy1, _) = spawn_proxy_server_with_state(cfg1)
+        .await
+        .expect("proxy1 starts");
+    let client = reqwest::Client::new();
+    let url1 = format!("{}/v1/chat/completions", proxy1.base_url());
+    let cmpl_url1 = format!("{}/v1/completions", proxy1.base_url());
+
+    // 1a. Non-streaming vs streaming with identical prompt must NOT collide.
+    let r_ns_miss = client
+        .post(&url1)
+        .json(&json!({
+            "model": "route-a-m1",
+            "stream": false,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "same prompt"}]
+        }))
+        .send()
+        .await
+        .expect("ns miss");
+    assert_eq!(r_ns_miss.headers().get("x-llmtap-cache").unwrap(), "MISS");
+    let ns_body = r_ns_miss.text().await.unwrap();
+    assert!(ns_body.contains("backendA|same-model|same prompt|call#1"));
+
+    let r_s_miss = client
+        .post(&url1)
+        .json(&json!({
+            "model": "route-a-m1",
+            "stream": true,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "same prompt"}]
+        }))
+        .send()
+        .await
+        .expect("s miss");
+    assert_eq!(
+        r_s_miss.headers().get("x-llmtap-cache").unwrap(),
+        "MISS",
+        "streaming request must NOT collide with non-streaming cache entry"
+    );
+    assert!(r_s_miss
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/event-stream"));
+    let s_body = r_s_miss.text().await.unwrap();
+    assert!(s_body.contains("backendA|same-model|same prompt|call#2"));
+    assert!(s_body.contains("data: [DONE]"));
+
+    // Repeat both -> both HIT with their respective wire formats.
+    let r_ns_hit = client
+        .post(&url1)
+        .json(&json!({
+            "model": "route-a-m1",
+            "stream": false,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "same prompt"}]
+        }))
+        .send()
+        .await
+        .expect("ns hit");
+    assert_eq!(r_ns_hit.headers().get("x-llmtap-cache").unwrap(), "HIT");
+    assert_eq!(r_ns_hit.text().await.unwrap(), ns_body);
+
+    let r_s_hit = client
+        .post(&url1)
+        .json(&json!({
+            "model": "route-a-m1",
+            "stream": true,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "same prompt"}]
+        }))
+        .send()
+        .await
+        .expect("s hit");
+    assert_eq!(r_s_hit.headers().get("x-llmtap-cache").unwrap(), "HIT");
+    assert_eq!(r_s_hit.text().await.unwrap(), s_body);
+
+    // 1b. Different resolved model on same backend must NOT collide.
+    let r_diff_model = client
+        .post(&url1)
+        .json(&json!({
+            "model": "route-a-m2",
+            "stream": false,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "same prompt"}]
+        }))
+        .send()
+        .await
+        .expect("diff model");
+    assert_eq!(
+        r_diff_model.headers().get("x-llmtap-cache").unwrap(),
+        "MISS"
+    );
+    assert!(r_diff_model
+        .text()
+        .await
+        .unwrap()
+        .contains("backendA|other-model|same prompt|call#3"));
+
+    // 1c. Different resolved backend with SAME model name must NOT collide.
+    let r_diff_backend = client
+        .post(&url1)
+        .json(&json!({
+            "model": "route-b-m1",
+            "stream": false,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "same prompt"}]
+        }))
+        .send()
+        .await
+        .expect("diff backend");
+    assert_eq!(
+        r_diff_backend.headers().get("x-llmtap-cache").unwrap(),
+        "MISS"
+    );
+    assert!(r_diff_backend
+        .text()
+        .await
+        .unwrap()
+        .contains("backendB|same-model|same prompt|call#1"));
+
+    // 1d. Different endpoints (/v1/chat/completions vs /v1/completions) with identical minimal body
+    // must NOT collide and return chat.completion payload to /v1/completions!
+    let minimal_body = json!({"model": "route-a-m1", "temperature": 0.0});
+    let r_chat_min = client
+        .post(&url1)
+        .json(&minimal_body)
+        .send()
+        .await
+        .expect("chat minimal");
+    assert_eq!(r_chat_min.headers().get("x-llmtap-cache").unwrap(), "MISS");
+    let chat_min_val: Value = r_chat_min.json().await.expect("chat json");
+    assert_eq!(chat_min_val["object"], "chat.completion");
+
+    let r_cmpl_min = client
+        .post(&cmpl_url1)
+        .json(&minimal_body)
+        .send()
+        .await
+        .expect("cmpl minimal");
+    assert_eq!(
+        r_cmpl_min.headers().get("x-llmtap-cache").unwrap(),
+        "MISS",
+        "/v1/completions must NOT collide with /v1/chat/completions cache entry"
+    );
+    let cmpl_min_val: Value = r_cmpl_min.json().await.expect("cmpl json");
+    assert_eq!(cmpl_min_val["object"], "text_completion");
+
+    proxy1.shutdown().await.expect("proxy1 shutdown");
+
+    // Part 2: `max_entries = 2` LRU eviction keeps most-recently-hit entry + `ttl_secs = 1`
+    // expires cleanly (for both non-streaming and streaming).
+    let dir2 = tempfile::tempdir().expect("dir2");
+    let cfg2 = single_backend_config(
+        format!("http://{addr_a}"),
+        dir2.path().join("lru_ttl.db"),
+        CacheMode::Deterministic,
+        2,
+        1,
+    );
+    let (proxy2, state2) = spawn_proxy_server_with_state(cfg2)
+        .await
+        .expect("proxy2 starts");
+    let url2 = format!("{}/v1/chat/completions", proxy2.base_url());
+
+    let send_prompt = |p: &'static str, is_stream: bool| {
+        let client = client.clone();
+        let url = url2.clone();
+        async move {
+            let r = client
+                .post(&url)
+                .json(&json!({
+                    "model": "fast",
+                    "stream": is_stream,
+                    "temperature": 0.0,
+                    "messages": [{"role": "user", "content": p}]
+                }))
+                .send()
+                .await
+                .expect("send");
+            assert_eq!(r.status(), StatusCode::OK);
+            let hdr = r
+                .headers()
+                .get("x-llmtap-cache")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let body = r.text().await.unwrap();
+            (hdr, body)
+        }
+    };
+
+    // LRU with max_entries=2: insert A, insert B, hit A (refreshes A), insert C => evicts B.
+    assert_eq!(send_prompt("lru-A", false).await.0, "MISS");
+    assert_eq!(send_prompt("lru-B", false).await.0, "MISS");
+    assert_eq!(send_prompt("lru-A", false).await.0, "HIT");
+    assert_eq!(send_prompt("lru-C", false).await.0, "MISS");
+
+    assert_eq!(state2.storage().cache_stats().await.unwrap().entries, 2);
+    assert_eq!(send_prompt("lru-A", false).await.0, "HIT");
+    assert_eq!(send_prompt("lru-C", false).await.0, "HIT");
+    assert_eq!(send_prompt("lru-B", false).await.0, "MISS");
+
+    // TTL = 1s expiry check for streaming.
+    let (h1, b1) = send_prompt("ttl-stream", true).await;
+    assert_eq!(h1, "MISS");
+    let (h2, b2) = send_prompt("ttl-stream", true).await;
+    assert_eq!(h2, "HIT");
+    assert_eq!(b1, b2);
+
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+
+    let (h3, b3) = send_prompt("ttl-stream", true).await;
+    assert_eq!(
+        h3, "MISS",
+        "streaming cache entry must expire cleanly after ttl_secs=1"
+    );
+    assert_ne!(
+        b3, b1,
+        "post-expiry miss must fetch fresh upstream response"
+    );
+    let (h4, b4) = send_prompt("ttl-stream", true).await;
+    assert_eq!(h4, "HIT");
+    assert_eq!(b4, b3);
+
+    proxy2.shutdown().await.expect("proxy2 shutdown");
+    let _ = tx_a.send(());
+    let _ = h_a.await;
+    let _ = tx_b.send(());
+    let _ = h_b.await;
+}
+
+#[tokio::test]
+async fn loopback_security_rejects_non_loopback_fast_unless_allow_lan() {
+    let forbidden_addrs = [
+        "0.0.0.0:0",
+        "[::]:0",
+        "192.168.1.50:0",
+        "10.0.0.1:8080",
+        "172.16.0.1:8080",
+        "[2001:db8::1]:8080",
+        "[::ffff:192.168.1.50]:8080",
+    ];
+
+    for bad in forbidden_addrs {
+        // 1. Direct validator check.
+        let err = validate_bind_addr(bad, false)
+            .expect_err(&format!("validate_bind_addr must reject {bad}"));
+        assert!(
+            matches!(err, LlmtapError::UnsafeBindAddress { .. }),
+            "expected UnsafeBindAddress for {bad}, got {err:?}"
+        );
+        assert!(
+            validate_bind_addr(bad, true).is_ok(),
+            "validate_bind_addr must accept {bad} when allow_lan=true"
+        );
+
+        // 2. spawn_proxy_server fails fast without binding or touching DB.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default();
+        cfg.server.bind = bad.to_string();
+        cfg.server.allow_lan = false;
+        cfg.cache.db_path = dir.path().join("should_not_create.db");
+        let start = Instant::now();
+        let proxy_err = match spawn_proxy_server(cfg).await {
+            Ok(srv) => {
+                let _ = srv.shutdown().await;
+                panic!("spawn_proxy_server must reject {bad}");
+            }
+            Err(err) => err,
+        };
+        assert!(
+            matches!(proxy_err, LlmtapError::UnsafeBindAddress { .. }),
+            "expected UnsafeBindAddress from proxy for {bad}, got {proxy_err:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(
+            !dir.path().join("should_not_create.db").exists(),
+            "loopback guard must fail BEFORE creating SQLite DB"
+        );
+
+        // 3. spawn_mock_server fails fast.
+        let mock_err = match spawn_mock_server(MockServerConfig {
+            bind: bad.to_string(),
+            allow_lan: false,
+            ..MockServerConfig::default()
+        })
+        .await
+        {
+            Ok(srv) => {
+                let _ = srv.shutdown().await;
+                panic!("spawn_mock_server must reject {bad}");
+            }
+            Err(err) => err,
+        };
+        assert!(
+            matches!(mock_err, LlmtapError::UnsafeBindAddress { .. }),
+            "expected UnsafeBindAddress from mock-server for {bad}, got {mock_err:?}"
+        );
+    }
+
+    // 4. CLI binary rejects 0.0.0.0:0, [::]:0, and non-loopback LAN IP fast without --allow-lan.
+    for (subcmd, bind) in [
+        ("serve", "0.0.0.0:0"),
+        ("serve", "[::]:0"),
+        ("serve", "192.168.1.50:0"),
+        ("mock-server", "0.0.0.0:0"),
+        ("mock-server", "[::]:0"),
+        ("mock-server", "192.168.1.50:0"),
+    ] {
+        let mut cmd = Command::cargo_bin("llmtap").expect("llmtap bin");
+        cmd.arg(subcmd).arg("--bind").arg(bind);
+        if subcmd == "serve" {
+            cmd.arg("--headless");
+        }
+        let start = Instant::now();
+        let output = cmd.output().expect("run cli");
+        assert!(
+            !output.status.success(),
+            "CLI `llmtap {subcmd} --bind {bind}` must fail without --allow-lan"
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--allow-lan"),
+            "stderr should mention --allow-lan for {subcmd} {bind}, got: {stderr}"
+        );
+    }
+
+    // 5. Loopback 127.0.0.1:0 succeeds without --allow-lan, and 0.0.0.0:0 succeeds WITH allow_lan=true.
+    let dir_ok = tempfile::tempdir().expect("dir ok");
+    let mut lan_cfg = Config::default();
+    lan_cfg.server.bind = "0.0.0.0:0".to_string();
+    lan_cfg.server.allow_lan = true;
+    lan_cfg.cache.db_path = dir_ok.path().join("lan.db");
+    let lan_proxy = spawn_proxy_server(lan_cfg)
+        .await
+        .expect("0.0.0.0:0 with allow_lan=true should bind");
+    lan_proxy.shutdown().await.expect("lan proxy shutdown");
+
+    let lan_mock = spawn_mock_server(MockServerConfig {
+        bind: "0.0.0.0:0".to_string(),
+        allow_lan: true,
+        ..MockServerConfig::default()
+    })
+    .await
+    .expect("mock-server 0.0.0.0:0 with allow_lan=true should bind");
+    lan_mock.shutdown().await.expect("lan mock shutdown");
+
+    // Verify [::1]:0 without allow_lan and [::]:0 with allow_lan if IPv6 is enabled on host.
+    if TcpListener::bind("[::1]:0").await.is_ok() {
+        let mut v6_loop = Config::default();
+        v6_loop.server.bind = "[::1]:0".to_string();
+        v6_loop.server.allow_lan = false;
+        v6_loop.cache.db_path = dir_ok.path().join("v6_loop.db");
+        let p = spawn_proxy_server(v6_loop)
+            .await
+            .expect("[::1]:0 should bind without allow_lan");
+        p.shutdown().await.expect("v6_loop shutdown");
+
+        let mut v6_lan = Config::default();
+        v6_lan.server.bind = "[::]:0".to_string();
+        v6_lan.server.allow_lan = true;
+        v6_lan.cache.db_path = dir_ok.path().join("v6_lan.db");
+        let p2 = spawn_proxy_server(v6_lan)
+            .await
+            .expect("[::]:0 should bind with allow_lan=true");
+        p2.shutdown().await.expect("v6_lan shutdown");
+    }
 }

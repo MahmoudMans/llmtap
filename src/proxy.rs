@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -171,6 +172,10 @@ impl From<StoredTrace> for CompletedTrace {
     }
 }
 
+/// Process-wide monotonic sequence counter so concurrent `ProxyState` instances sharing a SQLite
+/// database never collide on `traces.id` within the same millisecond.
+static GLOBAL_TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub struct ProxyState {
     pub config: Config,
     pub client: reqwest::Client,
@@ -180,7 +185,6 @@ pub struct ProxyState {
     cache_mode: AtomicU8,
     runtime_cache_hits: AtomicU64,
     runtime_cache_misses: AtomicU64,
-    trace_counter: AtomicU64,
     recent_traces: RwLock<VecDeque<CompletedTrace>>,
     trace_tx: broadcast::Sender<CompletedTrace>,
 }
@@ -207,7 +211,6 @@ impl ProxyState {
             cache_mode: AtomicU8::new(initial_mode),
             runtime_cache_hits: AtomicU64::new(0),
             runtime_cache_misses: AtomicU64::new(0),
-            trace_counter: AtomicU64::new(0),
             recent_traces: RwLock::new(VecDeque::with_capacity(MAX_RECENT_TRACES)),
             trace_tx,
         }
@@ -263,8 +266,9 @@ impl ProxyState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let seq = self.trace_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        format!("{epoch_ms:x}-{seq:04x}")
+        let pid_tag = std::process::id() & 0xffff;
+        let seq = GLOBAL_TRACE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("{epoch_ms:x}-{pid_tag:04x}-{seq:04x}")
     }
 
     /// Subscribes to live completed traces as streams finish.
@@ -1283,12 +1287,8 @@ async fn forward_endpoint(
     let total_candidates = candidates.len();
     for (idx, candidate) in candidates.into_iter().enumerate() {
         let candidate_cache_key = if cache_decision == CacheDecision::UseCache {
-            let key = compute_cache_key(
-                &candidate.backend.name,
-                &candidate.model,
-                wants_stream,
-                &payload,
-            );
+            let cache_scope = cache_backend_scope(&candidate.backend.name, path);
+            let key = compute_cache_key(&cache_scope, &candidate.model, wants_stream, &payload);
             match state
                 .storage
                 .cache_get(&key, state.config.cache.ttl_secs)
@@ -2105,6 +2105,17 @@ async fn healthz_handler(State(state): State<Arc<ProxyState>>) -> impl IntoRespo
     }))
 }
 
+/// Scopes the cache backend namespace by endpoint so `/v1/completions` and `/v1/embeddings`
+/// never collide with `/v1/chat/completions` on minimal/overlapping request payloads, while
+/// keeping `/v1/chat/completions` verbatim with `compute_cache_key(backend, model, stream, body)`.
+fn cache_backend_scope<'a>(backend: &'a str, endpoint: &str) -> Cow<'a, str> {
+    if endpoint == "/v1/chat/completions" {
+        Cow::Borrowed(backend)
+    } else {
+        Cow::Owned(format!("{backend}\x1f{endpoint}"))
+    }
+}
+
 fn is_retryable_status(status: StatusCode) -> bool {
     matches!(
         status,
@@ -2503,6 +2514,41 @@ mod tests {
         let trace = state.find_trace(&trace_id).expect("partial trace recorded");
         assert_eq!(trace.assembled_text, "half");
         assert!(trace.error_msg.is_some());
+    }
+
+    #[test]
+    fn trace_ids_are_unique_across_separate_proxy_states_and_endpoints_isolate_cache_keys() {
+        let s1 = test_state();
+        let s2 = test_state();
+        let id1 = s1.next_trace_id();
+        let id2 = s2.next_trace_id();
+        assert_ne!(
+            id1, id2,
+            "separate ProxyState instances must not collide on trace ID"
+        );
+
+        let minimal = json!({"temperature": 0.0});
+        let chat_key = compute_cache_key(
+            &cache_backend_scope("primary", "/v1/chat/completions"),
+            "m",
+            false,
+            &minimal,
+        );
+        let cmpl_key = compute_cache_key(
+            &cache_backend_scope("primary", "/v1/completions"),
+            "m",
+            false,
+            &minimal,
+        );
+        let emb_key = compute_cache_key(
+            &cache_backend_scope("primary", "/v1/embeddings"),
+            "m",
+            false,
+            &minimal,
+        );
+        assert_ne!(chat_key, cmpl_key);
+        assert_ne!(chat_key, emb_key);
+        assert_ne!(cmpl_key, emb_key);
     }
 
     #[test]
