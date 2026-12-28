@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -160,11 +161,18 @@ fn content_value_bytes(value: &Value) -> usize {
     }
 }
 
+#[derive(Debug, Clone)]
+struct BackendHealthRecord {
+    snapshot: BackendHealth,
+    seq: u64,
+}
+
 /// Backend registry, alias & prompt-length router, and health-aware candidate selector.
 pub struct SmartRouter {
     backends: Vec<BackendConfig>,
     routes: Vec<RouteConfig>,
-    health: Arc<RwLock<HashMap<String, BackendHealth>>>,
+    health: Arc<RwLock<HashMap<String, BackendHealthRecord>>>,
+    state_seq: AtomicU64,
     client: reqwest::Client,
     probe_timeout: Duration,
 }
@@ -179,12 +187,15 @@ impl SmartRouter {
         for backend in &backends {
             initial_health.insert(
                 backend.name.clone(),
-                BackendHealth {
-                    name: backend.name.clone(),
-                    base_url: backend.base_url.clone(),
-                    status: HealthStatus::Unknown,
-                    latency_ms: None,
-                    last_checked_epoch_ms: None,
+                BackendHealthRecord {
+                    snapshot: BackendHealth {
+                        name: backend.name.clone(),
+                        base_url: backend.base_url.clone(),
+                        status: HealthStatus::Unknown,
+                        latency_ms: None,
+                        last_checked_epoch_ms: None,
+                    },
+                    seq: 0,
                 },
             );
         }
@@ -193,6 +204,7 @@ impl SmartRouter {
             backends,
             routes,
             health: Arc::new(RwLock::new(initial_health)),
+            state_seq: AtomicU64::new(0),
             client,
             probe_timeout: Duration::from_secs(2),
         }
@@ -225,7 +237,7 @@ impl SmartRouter {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .get(name)
-            .map(|h| h.status)
+            .map(|r| r.snapshot.status)
             .unwrap_or(HealthStatus::Unknown)
     }
 
@@ -240,7 +252,7 @@ impl SmartRouter {
             .map(|b| {
                 guard
                     .get(&b.name)
-                    .cloned()
+                    .map(|r| r.snapshot.clone())
                     .unwrap_or_else(|| BackendHealth {
                         name: b.name.clone(),
                         base_url: b.base_url.clone(),
@@ -259,10 +271,11 @@ impl SmartRouter {
             .health
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = guard.get_mut(name) {
-            entry.status = HealthStatus::Unhealthy;
-            entry.latency_ms = None;
-            entry.last_checked_epoch_ms = Some(now_ms);
+        if let Some(record) = guard.get_mut(name) {
+            record.snapshot.status = HealthStatus::Unhealthy;
+            record.snapshot.latency_ms = None;
+            record.snapshot.last_checked_epoch_ms = Some(now_ms);
+            record.seq = self.state_seq.fetch_add(1, Ordering::AcqRel) + 1;
         }
     }
 
@@ -273,15 +286,18 @@ impl SmartRouter {
             .health
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = guard.get_mut(name) {
-            entry.status = HealthStatus::Healthy;
-            entry.latency_ms = Some(latency_ms);
-            entry.last_checked_epoch_ms = Some(now_ms);
+        if let Some(record) = guard.get_mut(name) {
+            record.snapshot.status = HealthStatus::Healthy;
+            record.snapshot.latency_ms = Some(latency_ms);
+            record.snapshot.last_checked_epoch_ms = Some(now_ms);
+            record.seq = self.state_seq.fetch_add(1, Ordering::AcqRel) + 1;
         }
     }
 
-    /// Probes a single backend's configured `health_path`, updates stored health, and returns it.
+    /// Probes a single backend's configured `health_path`, updates stored health (unless a newer
+    /// live-traffic health transition occurred while this probe was in flight), and returns it.
     pub async fn probe_backend(&self, backend: &BackendConfig) -> BackendHealth {
+        let probe_start_seq = self.state_seq.load(Ordering::Acquire);
         let url = join_url(&backend.base_url, &backend.health_path);
         let start = Instant::now();
         let result = self
@@ -310,7 +326,19 @@ impl SmartRouter {
             .health
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(backend.name.clone(), snapshot.clone());
+        if let Some(existing) = guard.get(&backend.name) {
+            if existing.seq > probe_start_seq {
+                return existing.snapshot.clone();
+            }
+        }
+        let next_seq = self.state_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        guard.insert(
+            backend.name.clone(),
+            BackendHealthRecord {
+                snapshot: snapshot.clone(),
+                seq: next_seq,
+            },
+        );
         snapshot
     }
 
@@ -331,7 +359,7 @@ impl SmartRouter {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.backends
                 .iter()
-                .filter(|b| match guard.get(&b.name) {
+                .filter(|b| match guard.get(&b.name).map(|r| &r.snapshot) {
                     None => true,
                     Some(h) if h.status == HealthStatus::Unknown => true,
                     Some(h) if h.status == HealthStatus::Unhealthy => h
@@ -350,7 +378,7 @@ impl SmartRouter {
     }
 
     /// Spawns a lightweight background task that probes all backends immediately and then every
-    /// `interval` until `shutdown_rx` becomes `true`.
+    /// `interval` until `shutdown_rx` becomes `true`, cancelling any in-flight probe on shutdown.
     pub fn spawn_health_prober(
         self: &Arc<Self>,
         interval: Duration,
@@ -359,19 +387,40 @@ impl SmartRouter {
         let router = Arc::clone(self);
         let probe_interval = interval.max(Duration::from_millis(20));
         tokio::spawn(async move {
-            // Immediate initial probe so health state is populated right after startup.
-            let _ = router.probe_all().await;
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            // Immediate initial probe so health state is populated right after startup, while
+            // still cancelling promptly if shutdown fires while a backend is blackholed.
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = router.probe_all() => {}
+            }
             loop {
                 if *shutdown_rx.borrow() {
                     break;
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep(probe_interval) => {
-                        let _ = router.probe_all().await;
-                    }
+                    biased;
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             break;
+                        }
+                    }
+                    _ = tokio::time::sleep(probe_interval) => {
+                        tokio::select! {
+                            biased;
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = router.probe_all() => {}
                         }
                     }
                 }
@@ -472,7 +521,7 @@ impl SmartRouter {
         for candidate in candidates {
             let status = guard
                 .get(&candidate.backend.name)
-                .map(|h| h.status)
+                .map(|r| r.snapshot.status)
                 .unwrap_or(HealthStatus::Unknown);
             if status == HealthStatus::Unhealthy {
                 unhealthy.push(candidate);
@@ -490,8 +539,9 @@ impl SmartRouter {
             .health
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = guard.get_mut(name) {
-            entry.status = status;
+        if let Some(record) = guard.get_mut(name) {
+            record.snapshot.status = status;
+            record.seq = self.state_seq.fetch_add(1, Ordering::AcqRel) + 1;
         }
     }
 }
@@ -741,5 +791,106 @@ mod tests {
             .await
             .expect("prober exits promptly")
             .expect("prober join ok");
+    }
+
+    #[tokio::test]
+    async fn stale_in_flight_health_probe_never_clobbers_newer_mark_unhealthy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            // Delay health response so a concurrent request failure (`mark_unhealthy`) lands
+            // while this probe is still in flight.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}",
+                )
+                .await;
+            let _ = socket.flush().await;
+        });
+
+        let backend = BackendConfig {
+            name: "slow-health".to_string(),
+            base_url: format!("http://{addr}"),
+            health_path: "/health".to_string(),
+            timeout_ms: 5000,
+        };
+        let router = Arc::new(SmartRouter::new(
+            vec![backend.clone()],
+            Vec::new(),
+            reqwest::Client::new(),
+        ));
+        router.mark_healthy("slow-health", 2);
+
+        let r_probe = Arc::clone(&router);
+        let probe_handle = tokio::spawn(async move { r_probe.probe_backend(&backend).await });
+
+        // Wait until the probe is definitely in flight, then fail a live request.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        router.mark_unhealthy("slow-health");
+        assert_eq!(
+            router.backend_status("slow-health"),
+            HealthStatus::Unhealthy
+        );
+
+        let _ = probe_handle.await.expect("probe join");
+        assert_eq!(
+            router.backend_status("slow-health"),
+            HealthStatus::Unhealthy,
+            "stale health probe started before mark_unhealthy must not clobber Unhealthy back to Healthy"
+        );
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn health_prober_shutdown_cancels_in_flight_blackholed_probe_promptly() {
+        use tokio::net::TcpListener;
+
+        // Accept TCP connections on `/health` and hold them open forever (blackhole).
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let blackhole = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let router = Arc::new(SmartRouter::new(
+            vec![BackendConfig {
+                name: "blackhole".to_string(),
+                base_url: format!("http://{addr}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            }],
+            Vec::new(),
+            reqwest::Client::new(),
+        ));
+        let (tx, rx) = watch::channel(false);
+        let handle = router.spawn_health_prober(Duration::from_secs(10), rx);
+
+        // Give the initial probe a moment to connect and stall on the blackhole socket.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let start = Instant::now();
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_millis(250), handle)
+            .await
+            .expect("shutdown must cancel in-flight blackholed probe without waiting 2s")
+            .expect("prober join ok");
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "shutdown took {:?}",
+            start.elapsed()
+        );
+        blackhole.abort();
     }
 }
