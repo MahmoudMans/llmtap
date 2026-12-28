@@ -5,6 +5,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
 use crate::config::CacheMode;
+use crate::proxy::CompletedTrace;
 use crate::sse::AssembledToolCall;
 use crate::storage::StoredTrace;
 
@@ -300,6 +301,117 @@ pub fn format_trace_detail(trace: &StoredTrace) -> String {
     out
 }
 
+fn fmt_delta_ms(orig: Option<f64>, replay: Option<f64>) -> String {
+    match (orig, replay) {
+        (Some(o), Some(r)) => format!("{:+.1}ms", r - o),
+        _ => "--".to_string(),
+    }
+}
+
+fn fmt_delta_tps(orig: Option<f64>, replay: Option<f64>) -> String {
+    match (orig, replay) {
+        (Some(o), Some(r)) => format!("{:+.1}", r - o),
+        _ => "--".to_string(),
+    }
+}
+
+/// Formats a side-by-side comparison between an original trace and its replayed execution.
+pub fn format_replay_report(original: &CompletedTrace, replayed: &CompletedTrace) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Replayed Trace: {} (from {})",
+        replayed.id, original.id
+    );
+    let _ = writeln!(
+        out,
+        "Target:         {} / {} (original: {} / {})",
+        replayed.backend, replayed.model, original.backend, original.model
+    );
+    let _ = writeln!(
+        out,
+        "Status:         HTTP {} (original: HTTP {})",
+        replayed.status_code, original.status_code
+    );
+    let _ = writeln!(
+        out,
+        "\n{:<18} {:>12} {:>12} {:>12}",
+        "Metric", "Original", "Replay", "Delta"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(57));
+    let _ = writeln!(
+        out,
+        "{:<18} {:>12} {:>12} {:>12}",
+        "TTFT",
+        fmt_opt_latency(original.ttft_ms),
+        fmt_opt_latency(replayed.ttft_ms),
+        fmt_delta_ms(original.ttft_ms, replayed.ttft_ms)
+    );
+    let _ = writeln!(
+        out,
+        "{:<18} {:>12} {:>12} {:>12}",
+        "Total",
+        fmt_opt_latency(Some(original.total_ms)),
+        fmt_opt_latency(Some(replayed.total_ms)),
+        fmt_delta_ms(Some(original.total_ms), Some(replayed.total_ms))
+    );
+    let _ = writeln!(
+        out,
+        "{:<18} {:>12} {:>12} {:>12}",
+        "Throughput (tok/s)",
+        fmt_opt_speed(original.tok_per_sec),
+        fmt_opt_speed(replayed.tok_per_sec),
+        fmt_delta_tps(original.tok_per_sec, replayed.tok_per_sec)
+    );
+    let token_delta = replayed.completion_tokens as i64 - original.completion_tokens as i64;
+    let _ = writeln!(
+        out,
+        "{:<18} {:>12} {:>12} {:>+12}",
+        "Completion tokens", original.completion_tokens, replayed.completion_tokens, token_delta
+    );
+
+    let same_output = original.assembled_text == replayed.assembled_text
+        && original.tool_calls_json == replayed.tool_calls_json;
+    let _ = writeln!(
+        out,
+        "\nOutput diff:    {}",
+        if same_output { "IDENTICAL" } else { "CHANGED" }
+    );
+
+    if let Some(ref err_msg) = replayed.error_msg {
+        let _ = writeln!(out, "Error:          {err_msg}");
+    }
+
+    if !same_output && !original.assembled_text.is_empty() {
+        let _ = writeln!(out, "\n--- Original Output ---");
+        let _ = writeln!(out, "{}", original.assembled_text);
+    }
+
+    if !replayed.assembled_text.is_empty() {
+        let _ = writeln!(out, "\n--- Replay Output ---");
+        let _ = writeln!(out, "{}", replayed.assembled_text);
+    }
+
+    if !replayed.tool_calls.is_empty() {
+        let _ = writeln!(out, "\n--- Replay Tool Calls ---");
+        for tc in &replayed.tool_calls {
+            let validity = if tc.arguments_valid_json {
+                "valid JSON"
+            } else {
+                "INVALID JSON"
+            };
+            let _ = writeln!(
+                out,
+                "#{} {} ({}) [{validity}]",
+                tc.index, tc.function.name, tc.id
+            );
+            let _ = writeln!(out, "{}", tc.pretty_arguments());
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,5 +700,58 @@ mod tests {
         assert!(md.contains("# llmtap Trace `exp-0001`"));
         assert!(md.contains("## Tool Calls"));
         assert!(md.contains("get_weather"));
+    }
+
+    #[test]
+    fn formats_replay_report_with_deltas_and_output_diff() {
+        let base = StoredTrace {
+            id: "orig-1".to_string(),
+            ts: "2026-12-28T01:00:00Z".to_string(),
+            backend: "slow".to_string(),
+            model: "qwen2.5:7b".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            stream: false,
+            cache_hit: false,
+            status_code: 200,
+            ttft_ms: Some(150.0),
+            total_ms: 400.0,
+            itl_p50_ms: None,
+            itl_p95_ms: None,
+            prompt_tokens: 10,
+            completion_tokens: 20,
+            usage_estimated: false,
+            tok_per_sec: Some(50.0),
+            has_tool_calls: false,
+            request_json: "{}".to_string(),
+            response_json: None,
+            assembled_text: "original reply".to_string(),
+            tool_calls_json: None,
+            error_msg: None,
+        };
+        let original = CompletedTrace::from(base.clone());
+        let mut replay_same = CompletedTrace::from(base);
+        replay_same.id = "rep-1".to_string();
+        replay_same.backend = "fast".to_string();
+        replay_same.model = "qwen2.5:1.5b".to_string();
+        replay_same.ttft_ms = Some(50.0);
+        replay_same.total_ms = 200.0;
+        replay_same.tok_per_sec = Some(80.0);
+        replay_same.completion_tokens = 25;
+
+        let same_report = format_replay_report(&original, &replay_same);
+        assert!(same_report.contains("Replayed Trace: rep-1 (from orig-1)"));
+        assert!(same_report.contains("-100.0ms"));
+        assert!(same_report.contains("-200.0ms"));
+        assert!(same_report.contains("+30.0"));
+        assert!(same_report.contains("+5"));
+        assert!(same_report.contains("Output diff:    IDENTICAL"));
+
+        let mut replay_changed = replay_same;
+        replay_changed.assembled_text = "different reply".to_string();
+        let diff_report = format_replay_report(&original, &replay_changed);
+        assert!(diff_report.contains("Output diff:    CHANGED"));
+        assert!(diff_report.contains("--- Original Output ---"));
+        assert!(diff_report.contains("original reply"));
+        assert!(diff_report.contains("different reply"));
     }
 }

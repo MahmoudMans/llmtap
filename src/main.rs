@@ -1,14 +1,15 @@
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use chrono::Utc;
 use clap::Parser;
 use llmtap::cli::{CacheCommand, Cli, Commands, TracesCommand};
 use llmtap::config::{DEFAULT_BIND, DEFAULT_DB_PATH};
 use llmtap::{
-    format_trace_detail, format_trace_export, format_traces_table, install_terminal_panic_hook,
-    restore_terminal, run_bench, run_mock_server, run_proxy_server, CompletedTrace, Config,
-    LlmtapError, Result, Storage, TraceQuery,
+    format_replay_report, format_trace_detail, format_trace_export, format_traces_table,
+    install_terminal_panic_hook, restore_terminal, run_bench, run_mock_server, run_proxy_server,
+    CompletedTrace, Config, LlmtapError, ProxyState, Result, Storage, TraceQuery,
 };
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
@@ -216,9 +217,23 @@ async fn run(cli: Cli) -> Result<()> {
                 Ok(())
             }
         },
-        Commands::Replay(_) => Err(LlmtapError::NotImplemented(
-            "llmtap replay is scheduled for Milestone 7".to_string(),
-        )),
+        Commands::Replay(args) => {
+            let mut config = Config::load(args.config.as_deref())?;
+            if let Some(db_path) = args.db_path {
+                config.cache.db_path = db_path;
+            }
+            let storage = Storage::open(&config.cache.db_path).await?;
+            let stored = storage.get_trace(&args.trace_id).await?.ok_or_else(|| {
+                LlmtapError::NotFound(format!("trace '{}' not found", args.trace_id))
+            })?;
+            let original = CompletedTrace::from(stored);
+            let state = Arc::new(ProxyState::new_with_storage(config, storage));
+            let replayed = state
+                .replay_trace(&original, args.backend.as_deref(), args.model.as_deref())
+                .await?;
+            print!("{}", format_replay_report(&original, &replayed));
+            Ok(())
+        }
         Commands::Cache(cache_args) => match cache_args.command {
             CacheCommand::Stats { db_path } => {
                 let path = resolve_db_path(db_path);
