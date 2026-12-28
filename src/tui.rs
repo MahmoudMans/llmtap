@@ -47,9 +47,16 @@ const MAX_SEARCH_INDEX_CHARS: usize = 16_384;
 /// Maximum number of unique tokens indexed per trace for subsequence fuzzy matching.
 const MAX_SEARCH_TOKENS: usize = 512;
 
-/// Maximum raw JSON payload size pretty-printed inline inside the Raw tab before truncating with
-/// a pointer to `[e] export -> JSON`.
-const MAX_RAW_TAB_DISPLAY_BYTES: usize = 256 * 1024;
+/// Maximum raw JSON payload size displayed inline per section inside the Raw tab before truncating
+/// with a pointer to `[e] export -> JSON`.
+const MAX_RAW_TAB_DISPLAY_BYTES: usize = 64 * 1024;
+
+/// Maximum text bytes rendered inline per message or assistant bubble inside the Conversation tab
+/// so multi-megabyte contexts never stall interactive TUI frames.
+const MAX_CONV_TEXT_DISPLAY_BYTES: usize = 64 * 1024;
+
+/// Maximum JSON/argument bytes rendered inline per tool call or schema inside the Tools tab.
+const MAX_TOOL_ITEM_DISPLAY_BYTES: usize = 16 * 1024;
 
 static TUI_RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TUI_ALT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1236,7 +1243,7 @@ impl TuiApp {
                 editing_model,
                 custom_model,
             } => {
-                let desired_height = (options.len() as u16 + 6).clamp(7, 18);
+                let desired_height = (options.len().min(12) as u16 + 6).clamp(7, 18);
                 let popup = centered_rect(76, desired_height, area);
                 frame.render_widget(Clear, popup);
 
@@ -1749,7 +1756,9 @@ impl TuiApp {
                     let mut rendered_any = false;
                     if !content.is_empty() {
                         rendered_any = true;
-                        for text_line in content.lines() {
+                        let display_content =
+                            cap_display_text(&content, MAX_CONV_TEXT_DISPLAY_BYTES, "Markdown");
+                        for text_line in display_content.lines() {
                             lines.push(Line::from(format!("  {text_line}")));
                         }
                     }
@@ -1791,7 +1800,8 @@ impl TuiApp {
                         .add_modifier(Modifier::BOLD),
                 )));
                 let text = value_to_display_text(prompt);
-                for text_line in text.lines() {
+                let display_text = cap_display_text(&text, MAX_CONV_TEXT_DISPLAY_BYTES, "Markdown");
+                for text_line in display_text.lines() {
                     lines.push(Line::from(format!("  {text_line}")));
                 }
                 lines.push(Line::raw(""));
@@ -1803,7 +1813,8 @@ impl TuiApp {
                         .add_modifier(Modifier::BOLD),
                 )));
                 let text = value_to_display_text(input);
-                for text_line in text.lines() {
+                let display_text = cap_display_text(&text, MAX_CONV_TEXT_DISPLAY_BYTES, "JSON");
+                for text_line in display_text.lines() {
                     lines.push(Line::from(format!("  {text_line}")));
                 }
                 lines.push(Line::raw(""));
@@ -1838,7 +1849,12 @@ impl TuiApp {
         }
 
         if !trace.assembled_text.is_empty() {
-            for text_line in trace.assembled_text.lines() {
+            let display_output = cap_display_text(
+                &trace.assembled_text,
+                MAX_CONV_TEXT_DISPLAY_BYTES,
+                "Markdown",
+            );
+            for text_line in display_output.lines() {
                 lines.push(Line::from(format!("  {text_line}")));
             }
         }
@@ -1936,7 +1952,9 @@ impl TuiApp {
                     Ok(val) if valid => {
                         let pretty = serde_json::to_string_pretty(&val)
                             .unwrap_or_else(|_| tc.function.arguments.clone());
-                        for arg_line in pretty.lines() {
+                        let display =
+                            cap_display_text(&pretty, MAX_TOOL_ITEM_DISPLAY_BYTES, "JSON");
+                        for arg_line in display.lines() {
                             lines.push(Line::from(Span::styled(
                                 format!("    {arg_line}"),
                                 Style::default().fg(Color::Green),
@@ -1944,7 +1962,12 @@ impl TuiApp {
                         }
                     }
                     Ok(_) => {
-                        for arg_line in tc.function.arguments.lines() {
+                        let display = cap_display_text(
+                            &tc.function.arguments,
+                            MAX_TOOL_ITEM_DISPLAY_BYTES,
+                            "JSON",
+                        );
+                        for arg_line in display.lines() {
                             lines.push(Line::from(Span::styled(
                                 format!("    {arg_line}"),
                                 Style::default().fg(Color::Red),
@@ -1962,7 +1985,12 @@ impl TuiApp {
                                 Style::default().fg(Color::Red),
                             )));
                         } else {
-                            for arg_line in tc.function.arguments.lines() {
+                            let display = cap_display_text(
+                                &tc.function.arguments,
+                                MAX_TOOL_ITEM_DISPLAY_BYTES,
+                                "JSON",
+                            );
+                            for arg_line in display.lines() {
                                 lines.push(Line::from(Span::styled(
                                     format!("    {arg_line}"),
                                     Style::default().fg(Color::Red),
@@ -2007,7 +2035,9 @@ impl TuiApp {
                     )));
                 }
                 if let Some(ref params_pretty) = schema.parameters_pretty {
-                    for param_line in params_pretty.lines() {
+                    let display =
+                        cap_display_text(params_pretty, MAX_TOOL_ITEM_DISPLAY_BYTES, "JSON");
+                    for param_line in display.lines() {
                         lines.push(Line::from(Span::styled(
                             format!("     {param_line}"),
                             Style::default().fg(Color::White),
@@ -2137,12 +2167,17 @@ impl TuiApp {
                 "stream": true,
                 "saw_done": trace.saw_done,
                 "malformed_sse_chunks": trace.malformed_sse_chunks,
-                "assembled_text": trace.assembled_text,
+                "assembled_text": cap_display_text(
+                    &trace.assembled_text,
+                    MAX_RAW_TAB_DISPLAY_BYTES,
+                    "JSON",
+                ),
                 "tool_calls": resolve_trace_tool_calls(trace),
                 "error_msg": trace.error_msg,
             });
             let pretty = serde_json::to_string_pretty(&synthetic).unwrap_or_default();
-            for json_line in pretty.lines() {
+            let display = cap_display_text(&pretty, MAX_RAW_TAB_DISPLAY_BYTES, "JSON");
+            for json_line in display.lines() {
                 lines.push(Line::from(format!("  {json_line}")));
             }
         } else if let Some(ref err_msg) = trace.error_msg {
@@ -2677,15 +2712,23 @@ fn pretty_json_or_raw(raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
-fn pretty_json_capped(raw: &str, max_bytes: usize) -> String {
-    if raw.len() <= max_bytes {
-        return pretty_json_or_raw(raw);
+fn cap_display_text(input: &str, max_bytes: usize, export_hint: &str) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
     }
-    let slice = truncate_utf8_bytes(raw, max_bytes);
-    let omitted = raw.len().saturating_sub(slice.len());
+    let slice = truncate_utf8_bytes(input, max_bytes);
+    let omitted = input.len().saturating_sub(slice.len());
     format!(
-        "{slice}\n... (truncated {omitted} bytes for live view; press [e] -> JSON for full payload)"
+        "{slice}\n... (truncated {omitted} bytes for live view; press [e] -> {export_hint} for full payload)"
     )
+}
+
+fn pretty_json_capped(raw: &str, max_bytes: usize) -> String {
+    if raw.len() > max_bytes {
+        return cap_display_text(raw, max_bytes, "JSON");
+    }
+    let pretty = pretty_json_or_raw(raw);
+    cap_display_text(&pretty, max_bytes, "JSON")
 }
 
 fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
@@ -2748,6 +2791,9 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
 }
 
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return Rect::new(area.x, area.y, 0, 0);
+    }
     let width = ((u32::from(area.width) * u32::from(percent_x.min(100))) / 100)
         .max(10)
         .min(u32::from(area.width)) as u16;
@@ -4699,5 +4745,165 @@ mod tests {
                 "for bind_addr={bind_addr:?}, expected {expected_url:?} in:\n{exported}"
             );
         }
+    }
+
+    #[test]
+    fn adversarial_huge_payloads_malformed_tools_html_502_and_tiny_rects_stay_bounded() {
+        // 1. centered_rect must NEVER exceed area bounds, even on zero-height/zero-width Rect.
+        let zero_h = centered_rect(58, 8, Rect::new(0, 0, 20, 0));
+        assert_eq!(
+            zero_h.height, 0,
+            "centered_rect must not exceed area.height"
+        );
+        let zero_w = centered_rect(58, 8, Rect::new(0, 0, 0, 20));
+        assert_eq!(zero_w.width, 0, "centered_rect must not exceed area.width");
+
+        // 2. pretty_json_capped must cap AFTER pretty-printing too (compact JSON expansion bomb).
+        let compact_array = format!("[{}]", vec!["1"; 20_000].join(","));
+        assert!(compact_array.len() < MAX_RAW_TAB_DISPLAY_BYTES);
+        let capped = pretty_json_capped(&compact_array, MAX_RAW_TAB_DISPLAY_BYTES);
+        assert!(
+            capped.len() <= MAX_RAW_TAB_DISPLAY_BYTES + 256,
+            "pretty_json_capped must bound expanded output size, got {} bytes",
+            capped.len()
+        );
+        assert!(capped.contains("truncated"));
+
+        // 3. Adversarial traces: >300KB multibyte prompt + >300KB streaming output + 120 tool calls,
+        //    HTML 502 error trace, and empty/binary non-streaming trace.
+        let huge_prompt = "مرحبا 日本語 🚀 ".repeat(18_000); // > 350 KB UTF-8
+        let huge_output = "token-stream-output-🌍 ".repeat(16_000); // > 350 KB UTF-8
+        let mut tool_calls = Vec::with_capacity(120);
+        for i in 0..120usize {
+            let args = if i % 2 == 0 {
+                format!("{{\"idx\":{i},\"broken\": ")
+            } else {
+                format!("{{\"idx\":{i},\"payload\":\"{}\"}}", "x".repeat(512))
+            };
+            tool_calls.push(AssembledToolCall::from_parts(
+                i,
+                format!("call_{i}"),
+                "function".to_string(),
+                format!("tool_{}", i % 5),
+                args,
+            ));
+        }
+        let mut huge_trace = make_trace(
+            "huge-1",
+            "2026-12-28T01:10:00Z",
+            "primary",
+            "mock-huge",
+            true,
+            200,
+            json!({
+                "model": "mock-huge",
+                "stream": true,
+                "messages": [{"role": "user", "content": huge_prompt}],
+                "tools": [{"type": "function", "function": {"name": "tool_0", "parameters": {"type": "object"}}}]
+            })
+            .to_string(),
+            &huge_output,
+            tool_calls,
+        );
+        huge_trace.response_json = None;
+
+        let mut html_502 = make_trace(
+            "html-502",
+            "2026-12-28T01:10:01Z",
+            "edge",
+            "mock-err",
+            false,
+            502,
+            json!({"model": "mock-err", "messages": []}).to_string(),
+            "",
+            Vec::new(),
+        );
+        html_502.response_json =
+            Some("<html><body><h1>502 Bad Gateway</h1><p>nginx</p></body></html>".to_string());
+        html_502.error_msg = Some("upstream HTTP 502".to_string());
+
+        let mut binary_200 = make_trace(
+            "bin-200",
+            "2026-12-28T01:10:02Z",
+            "edge",
+            "mock-bin",
+            false,
+            200,
+            compact_array,
+            "",
+            Vec::new(),
+        );
+        binary_200.response_json = None;
+
+        let mut app = TuiApp::new(
+            "127.0.0.1:8080",
+            CacheMode::Deterministic,
+            sample_backends(),
+        );
+        app.push_trace(binary_200);
+        app.push_trace(html_502);
+        app.push_trace(huge_trace);
+
+        // Render all 4 tabs on the huge streaming trace and verify bounded output & fast draw.
+        let draw_start = Instant::now();
+        for tab in DetailTab::ALL {
+            app.set_active_tab(tab);
+            for (w, h) in [
+                (0, 0),
+                (1, 1),
+                (4, 4),
+                (12, 6),
+                (50, 15),
+                (80, 24),
+                (140, 40),
+            ] {
+                let _ = render_to_buffer(&app, w, h);
+            }
+            // Exercise scrolling and modals on each tab.
+            app.handle_key_event(key(KeyCode::PageDown));
+            app.handle_key_event(key(KeyCode::Char('J')));
+            app.handle_key_event(key(KeyCode::Char('K')));
+            app.handle_key_event(key(KeyCode::PageUp));
+        }
+        assert!(
+            draw_start.elapsed() < Duration::from_secs(3),
+            "rendering huge trace across all tabs and terminal sizes took too long: {:?}",
+            draw_start.elapsed()
+        );
+
+        // Verify Raw tab caps streaming synthetic payload too (no 350KB+ unbounded render).
+        app.set_active_tab(DetailTab::Raw);
+        let _ = render_to_buffer(&app, 80, 24);
+        let raw_max_scroll = app.last_detail_max_scroll.get().unwrap_or(0);
+        assert!(
+            raw_max_scroll < 10_000,
+            "Raw tab on huge streaming trace should be capped, got max_scroll={raw_max_scroll}"
+        );
+
+        // Cycle through all traces, search filter, export modal, and replay modal cleanly.
+        app.handle_key_event(key(KeyCode::Char('j')));
+        app.set_active_tab(DetailTab::Raw);
+        let _ = render_to_buffer(&app, 80, 24);
+        app.handle_key_event(key(KeyCode::Char('j')));
+        let _ = render_to_buffer(&app, 80, 24);
+
+        app.handle_key_event(key(KeyCode::Char('/')));
+        app.handle_key_event(key(KeyCode::Char('5')));
+        app.handle_key_event(key(KeyCode::Char('0')));
+        app.handle_key_event(key(KeyCode::Char('2')));
+        let _ = render_to_buffer(&app, 80, 24);
+        app.handle_key_event(key(KeyCode::Esc));
+
+        app.handle_key_event(key(KeyCode::Char('e')));
+        let _ = render_to_buffer(&app, 50, 15);
+        app.handle_key_event(key(KeyCode::Esc));
+
+        app.handle_key_event(key(KeyCode::Char('r')));
+        let _ = render_to_buffer(&app, 50, 15);
+        app.handle_key_event(key(KeyCode::Char('m')));
+        app.handle_key_event(key(KeyCode::Char('x')));
+        let _ = render_to_buffer(&app, 50, 15);
+        app.handle_key_event(key(KeyCode::Esc));
+        app.handle_key_event(key(KeyCode::Esc));
     }
 }
