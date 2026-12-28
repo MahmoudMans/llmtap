@@ -720,3 +720,190 @@ async fn cli_cache_stats_and_clear_commands() {
         .success()
         .stdout(predicate::str::contains("Cache entries:  0 (0 streaming)"));
 }
+
+#[tokio::test]
+async fn streaming_cache_persists_when_client_closes_immediately_after_done() {
+    use axum::body::Body;
+    use axum::http::{header, StatusCode};
+    use axum::response::Response;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use bytes::Bytes;
+    use futures_util::stream;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sse upstream");
+    let addr = listener.local_addr().expect("addr");
+
+    let app = Router::new()
+        .route("/health", get(|| async { axum::Json(json!({"status": "ok"})) }))
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                let initial = stream::iter(vec![
+                    Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                        b"data: {\"id\":\"done-drop\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cached-after-done\"}}]}\n\n",
+                    )),
+                    Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: [DONE]\n\n")),
+                ]);
+                let trailing_pause = stream::once(async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Ok::<Bytes, std::io::Error>(Bytes::new())
+                });
+                let body = futures_util::StreamExt::chain(initial, trailing_pause);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .body(Body::from_stream(body))
+                    .expect("sse response")
+            }),
+        );
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (proxy, state) = spawn_proxy_server_with_state(build_cache_test_config(
+        format!("http://{addr}"),
+        dir.path().join("drop_after_done.db"),
+        CacheMode::Deterministic,
+        10,
+        3600,
+    ))
+    .await
+    .expect("proxy starts");
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", proxy.base_url());
+    let req_body = json!({
+        "model": "fast",
+        "stream": true,
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "Drop immediately after DONE"}]
+    });
+
+    let mut r1 = client.post(&url).json(&req_body).send().await.expect("r1");
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(
+        r1.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let mut seen = Vec::new();
+    while let Some(chunk) = r1.chunk().await.expect("chunk") {
+        seen.extend_from_slice(&chunk);
+        if seen
+            .windows(b"data: [DONE]".len())
+            .any(|w| w == b"data: [DONE]")
+        {
+            break;
+        }
+    }
+    // Drop client response immediately upon seeing `[DONE]`, before upstream EOF arrives.
+    drop(r1);
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if state
+                .storage()
+                .cache_stats()
+                .await
+                .is_ok_and(|s| s.entries == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("streaming cache entry persisted after post-[DONE] client drop");
+
+    let t_hit = Instant::now();
+    let r2 = client.post(&url).json(&req_body).send().await.expect("r2");
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(
+        r2.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    assert!(r2
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/event-stream")));
+    let body2 = r2.text().await.expect("hit body");
+    assert!(
+        t_hit.elapsed() < Duration::from_millis(10),
+        "expected cached SSE HIT in < 10ms, got {:?}",
+        t_hit.elapsed()
+    );
+    assert!(body2.contains("cached-after-done"));
+    assert!(body2.contains("data: [DONE]"));
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    let _ = tx.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn embeddings_all_mode_isolates_dimensions_and_encoding_format() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-cache".to_string(),
+        ttft_ms: 0,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    let (proxy, _state) = spawn_proxy_server_with_state(build_cache_test_config(
+        mock.base_url(),
+        dir.path().join("embeddings_cache.db"),
+        CacheMode::All,
+        100,
+        3600,
+    ))
+    .await
+    .expect("proxy starts");
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/embeddings", proxy.base_url());
+    let dim256 = json!({"model": "fast", "input": "hello", "dimensions": 256});
+    let dim512 = json!({"model": "fast", "input": "hello", "dimensions": 512});
+    let base64 =
+        json!({"model": "fast", "input": "hello", "dimensions": 256, "encoding_format": "base64"});
+
+    for (payload, expected) in [
+        (&dim256, "MISS"),
+        (&dim256, "HIT"),
+        (&dim512, "MISS"),
+        (&base64, "MISS"),
+    ] {
+        let resp = client.post(&url).json(payload).send().await.expect("emb");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("x-llmtap-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected)
+        );
+        let _ = resp.bytes().await.expect("emb body");
+    }
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+}

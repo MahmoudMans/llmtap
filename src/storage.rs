@@ -31,6 +31,8 @@ const CACHE_KEY_FIELDS: &[&str] = &[
     "seed",
     "stop",
     "stream_options",
+    "encoding_format",
+    "dimensions",
 ];
 
 /// Decision produced by evaluating the active cache mode and per-request headers.
@@ -1131,5 +1133,95 @@ mod tests {
         assert_eq!(cleared_all, 1);
         let after = storage.cache_stats().await.expect("stats after");
         assert_eq!(after.entries, 0);
+    }
+
+    #[tokio::test]
+    async fn sqlite_schema_matches_spec_columns_verbatim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(dir.path().join("schema.db"))
+            .await
+            .expect("open storage");
+
+        let (trace_cols, cache_cols) = storage
+            .run_blocking(|conn| {
+                let mut t_stmt = conn
+                    .prepare("PRAGMA table_info(traces)")
+                    .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+                let traces: Vec<String> = t_stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map_err(|e| LlmtapError::Storage(e.to_string()))?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+
+                let mut c_stmt = conn
+                    .prepare("PRAGMA table_info(cache)")
+                    .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+                let cache: Vec<String> = c_stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map_err(|e| LlmtapError::Storage(e.to_string()))?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+
+                Ok((traces, cache))
+            })
+            .await
+            .expect("pragma table_info");
+
+        assert_eq!(
+            trace_cols,
+            vec![
+                "id",
+                "ts",
+                "backend",
+                "model",
+                "endpoint",
+                "stream",
+                "cache_hit",
+                "status_code",
+                "ttft_ms",
+                "total_ms",
+                "itl_p50_ms",
+                "itl_p95_ms",
+                "prompt_tokens",
+                "completion_tokens",
+                "usage_estimated",
+                "tok_per_sec",
+                "has_tool_calls",
+                "request_json",
+                "response_json",
+                "assembled_text",
+                "tool_calls_json",
+                "error_msg",
+            ]
+        );
+        assert_eq!(
+            cache_cols,
+            vec![
+                "cache_key",
+                "model",
+                "is_stream",
+                "response_headers_json",
+                "payload_blob",
+                "created_at",
+                "last_hit_at",
+                "hit_count",
+            ]
+        );
+    }
+
+    #[test]
+    fn embedding_cache_keys_isolate_dimensions_and_encoding_format() {
+        let base = serde_json::json!({"input": "hello", "dimensions": 256});
+        let diff_dim = serde_json::json!({"input": "hello", "dimensions": 512});
+        let diff_fmt =
+            serde_json::json!({"input": "hello", "dimensions": 256, "encoding_format": "base64"});
+
+        let k_base = compute_cache_key("mock", "emb-m", false, &base);
+        let k_dim = compute_cache_key("mock", "emb-m", false, &diff_dim);
+        let k_fmt = compute_cache_key("mock", "emb-m", false, &diff_fmt);
+
+        assert_ne!(k_base, k_dim);
+        assert_ne!(k_base, k_fmt);
+        assert_ne!(k_dim, k_fmt);
     }
 }

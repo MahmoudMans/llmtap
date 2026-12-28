@@ -952,55 +952,57 @@ impl SseTeeStream {
         };
 
         self.pending_terminal = Some(terminal);
-        self.finalizing = Some(Box::pin(async move {
-            let state = Arc::clone(&meta.state);
-            if let Some(cache_spec) = meta.cache_write {
-                if trace.status_code == 200
-                    && trace.error_msg.is_none()
-                    && !trace.raw_sse_truncated
-                    && !trace.raw_sse_chunks.is_empty()
+        self.finalizing = Some(Box::pin(persist_stream_trace_and_cache(trace, meta)));
+    }
+}
+
+async fn persist_stream_trace_and_cache(trace: CompletedTrace, meta: StreamTraceMeta) {
+    let state = Arc::clone(&meta.state);
+    if let Some(cache_spec) = meta.cache_write {
+        if trace.status_code == 200
+            && trace.error_msg.is_none()
+            && !trace.raw_sse_truncated
+            && !trace.raw_sse_chunks.is_empty()
+        {
+            let total_len: usize = trace.raw_sse_chunks.iter().map(Bytes::len).sum();
+            let mut blob = Vec::with_capacity(total_len);
+            for chunk in &trace.raw_sse_chunks {
+                blob.extend_from_slice(chunk);
+            }
+            let cached_meta = CachedResponseMeta {
+                content_type: cache_spec.content_type,
+                prompt_tokens: trace.prompt_tokens,
+                completion_tokens: trace.completion_tokens,
+                usage_estimated: trace.usage_estimated,
+                assembled_text: trace.assembled_text.clone(),
+                tool_calls_json: trace.tool_calls_json.clone(),
+                has_tool_calls: trace.has_tool_calls,
+            };
+            if let Ok(headers_json) = serde_json::to_string(&cached_meta) {
+                if let Err(err) = state
+                    .storage
+                    .cache_put(
+                        cache_spec.cache_key,
+                        trace.model.clone(),
+                        true,
+                        headers_json,
+                        blob,
+                        cache_spec.max_entries,
+                        cache_spec.ttl_secs,
+                    )
+                    .await
                 {
-                    let total_len: usize = trace.raw_sse_chunks.iter().map(Bytes::len).sum();
-                    let mut blob = Vec::with_capacity(total_len);
-                    for chunk in &trace.raw_sse_chunks {
-                        blob.extend_from_slice(chunk);
-                    }
-                    let cached_meta = CachedResponseMeta {
-                        content_type: cache_spec.content_type,
-                        prompt_tokens: trace.prompt_tokens,
-                        completion_tokens: trace.completion_tokens,
-                        usage_estimated: trace.usage_estimated,
-                        assembled_text: trace.assembled_text.clone(),
-                        tool_calls_json: trace.tool_calls_json.clone(),
-                        has_tool_calls: trace.has_tool_calls,
-                    };
-                    if let Ok(headers_json) = serde_json::to_string(&cached_meta) {
-                        if let Err(err) = state
-                            .storage
-                            .cache_put(
-                                cache_spec.cache_key,
-                                trace.model.clone(),
-                                true,
-                                headers_json,
-                                blob,
-                                cache_spec.max_entries,
-                                cache_spec.ttl_secs,
-                            )
-                            .await
-                        {
-                            tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist streaming cache entry");
-                        }
-                    }
+                    tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist streaming cache entry");
                 }
             }
-
-            let stored = StoredTrace::from(&trace);
-            if let Err(err) = state.storage.insert_trace(stored).await {
-                tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist streaming trace");
-            }
-            state.record_trace(trace);
-        }));
+        }
     }
+
+    let stored = StoredTrace::from(&trace);
+    if let Err(err) = state.storage.insert_trace(stored).await {
+        tracing::warn!(trace_id = %trace.id, error = %err, "failed to persist streaming trace");
+    }
+    state.record_trace(trace);
 }
 
 impl Stream for SseTeeStream {
@@ -1136,13 +1138,10 @@ impl Drop for SseTeeStream {
             };
             if let Some((trace, meta)) = self.take_completed_trace(err) {
                 self.finished = true;
-                let stored = StoredTrace::from(&trace);
-                meta.state.record_trace(trace);
-                let storage = meta.state.storage.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = storage.insert_trace(stored).await;
-                    });
+                    handle.spawn(persist_stream_trace_and_cache(trace, meta));
+                } else {
+                    meta.state.record_trace(trace);
                 }
             }
         }
