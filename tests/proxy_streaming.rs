@@ -12,7 +12,12 @@ use futures_util::{stream, StreamExt};
 use llmtap::config::{
     BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget, ServerConfig,
 };
-use llmtap::{spawn_mock_server, spawn_proxy_server_with_state, MockServerConfig, Storage};
+use llmtap::{
+    spawn_mock_server, spawn_proxy_server_with_state, AssembledToolCall, AssembledToolFunction,
+    CompletedTrace, DetailTab, MockServerConfig, Storage, TuiApp,
+};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1725,4 +1730,486 @@ primary = {{ backend = "mock", model = "mock-cli" }}
         parsed_tcs[0]["function"]["parsed_arguments"]["city"],
         "Tunis"
     );
+}
+
+fn make_large_tui_trace(id: &str, target_payload_bytes: usize) -> CompletedTrace {
+    let chunk_text = "x".repeat(4096);
+    let msg_count = (target_payload_bytes / 4096).max(4);
+    let messages: Vec<Value> = (0..msg_count)
+        .map(|i| {
+            json!({
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("msg-{i}: {chunk_text}")
+            })
+        })
+        .collect();
+    let request_json = serde_json::to_string(&json!({
+        "model": "fast",
+        "stream": true,
+        "messages": messages,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": { "type": "string" },
+                        "unit": { "type": "string" }
+                    },
+                    "required": ["city"]
+                }
+            }
+        }]
+    }))
+    .expect("serialize large request_json");
+
+    let tool_calls = vec![AssembledToolCall {
+        index: 0,
+        id: format!("call_{id}"),
+        call_type: "function".to_string(),
+        function: AssembledToolFunction {
+            name: "get_weather".to_string(),
+            arguments: r#"{"city":"Tunis","unit":"celsius"}"#.to_string(),
+            parsed_arguments: Some(json!({"city": "Tunis", "unit": "celsius"})),
+        },
+        arguments_valid_json: true,
+    }];
+    let tool_calls_json = serde_json::to_string(&tool_calls).ok();
+
+    CompletedTrace {
+        id: id.to_string(),
+        ts: "2026-12-28T00:00:00Z".to_string(),
+        backend: "mock".to_string(),
+        model: "mock-tui".to_string(),
+        endpoint: "/v1/chat/completions".to_string(),
+        stream: true,
+        cache_hit: false,
+        status_code: 200,
+        ttft_ms: Some(18.0),
+        total_ms: 95.0,
+        itl_p50_ms: Some(5.0),
+        itl_p95_ms: Some(8.0),
+        prompt_tokens: 1024,
+        completion_tokens: 64,
+        usage_estimated: false,
+        tok_per_sec: Some(200.0),
+        has_tool_calls: true,
+        request_json,
+        response_json: None,
+        assembled_text: "Mock large trace response for TUI stress.".to_string(),
+        tool_calls,
+        tool_calls_json,
+        error_msg: None,
+        request_headers: vec![("content-type".to_string(), "application/json".to_string())],
+        response_headers: vec![
+            (
+                "content-type".to_string(),
+                "text/event-stream; charset=utf-8".to_string(),
+            ),
+            ("x-llmtap-trace-id".to_string(), id.to_string()),
+        ],
+        raw_sse_chunks: Vec::new(),
+        raw_sse_truncated: false,
+        malformed_sse_chunks: 0,
+        saw_done: true,
+    }
+}
+
+#[tokio::test]
+async fn streaming_throughput_does_not_stall_during_concurrent_tui_updates_and_rendering() {
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-tui-load".to_string(),
+        ttft_ms: 20,
+        tok_per_sec: 200,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock server starts");
+
+    let (proxy, state) = spawn_proxy_server_with_state(build_streaming_test_config(
+        mock.base_url(),
+        "mock-tui-load",
+    ))
+    .await
+    .expect("proxy starts");
+
+    let mut trace_rx = state.subscribe_traces();
+    let tui_state = state.clone();
+    let tui_bind = proxy.base_url();
+    let (tui_stop_tx, mut tui_stop_rx) = oneshot::channel::<()>();
+
+    let tui_handle = tokio::spawn(async move {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = TuiApp::new(
+            tui_bind,
+            CacheMode::Deterministic,
+            tui_state.router().health_snapshot(),
+        );
+        app.push_trace(make_large_tui_trace("seed-large-0", 256 * 1024));
+
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let mut seen_live_ids = HashSet::new();
+        let mut render_count = 0usize;
+        let mut lagged_count = 0usize;
+        let mut synthetic_pushed = 1usize;
+
+        loop {
+            tokio::select! {
+                _ = &mut tui_stop_rx => {
+                    while let Ok(trace) = trace_rx.try_recv() {
+                        seen_live_ids.insert(trace.id.clone());
+                        app.push_trace(trace);
+                    }
+                    terminal.draw(|f| app.render(f)).expect("final draw");
+                    render_count += 1;
+                    break;
+                }
+                recv_res = trace_rx.recv() => {
+                    match recv_res {
+                        Ok(trace) => {
+                            seen_live_ids.insert(trace.id.clone());
+                            app.push_trace(trace);
+                            while let Ok(more) = trace_rx.try_recv() {
+                                seen_live_ids.insert(more.id.clone());
+                                app.push_trace(more);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            lagged_count += 1;
+                            for arc_trace in tui_state.recent_traces_arc() {
+                                seen_live_ids.insert(arc_trace.id.clone());
+                                app.push_trace((*arc_trace).clone());
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = tick.tick() => {
+                    if synthetic_pushed < 3 {
+                        app.push_trace(make_large_tui_trace(
+                            &format!("seed-large-{synthetic_pushed}"),
+                            256 * 1024,
+                        ));
+                        synthetic_pushed += 1;
+                    }
+                    app.set_backends(tui_state.router().health_snapshot());
+                    app.set_active_tab(DetailTab::ALL[render_count % DetailTab::ALL.len()]);
+                    if render_count.is_multiple_of(3) {
+                        let _snapshot = tui_state.recent_traces_arc();
+                    }
+                    terminal.draw(|f| app.render(f)).expect("tui draw");
+                    render_count += 1;
+                }
+            }
+        }
+
+        (seen_live_ids, render_count, lagged_count)
+    });
+
+    let base_url = proxy.base_url();
+    let client = reqwest::Client::new();
+    let overall_start = Instant::now();
+
+    let mut stream_handles = Vec::with_capacity(16);
+    for i in 0..16usize {
+        let client = client.clone();
+        let url = format!("{base_url}/v1/chat/completions");
+        stream_handles.push(tokio::spawn(async move {
+            let start = Instant::now();
+            let mut resp = client
+                .post(url)
+                .json(&json!({
+                    "model": "fast",
+                    "stream": true,
+                    "temperature": 0.7,
+                    "messages": [{"role": "user", "content": format!("Concurrent TUI streaming request #{i}")}]
+                }))
+                .send()
+                .await
+                .expect("streaming request sends");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let trace_id = resp
+                .headers()
+                .get("x-llmtap-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .expect("trace id header")
+                .to_string();
+
+            let mut first: Option<Duration> = None;
+            let mut chunk_count = 0usize;
+            let mut raw = Vec::new();
+            while let Some(chunk) = resp.chunk().await.expect("read stream chunk") {
+                if !chunk.is_empty() {
+                    if first.is_none() {
+                        first = Some(start.elapsed());
+                    }
+                    chunk_count += 1;
+                    raw.extend_from_slice(&chunk);
+                }
+            }
+            let total = start.elapsed();
+            let first = first.expect("received at least one SSE chunk");
+            let text = String::from_utf8(raw).expect("valid utf8 SSE");
+            assert!(text.contains("data: [DONE]"));
+            (trace_id, first, total, chunk_count)
+        }));
+    }
+
+    let mut non_stream_handles = Vec::with_capacity(4);
+    for i in 0..4usize {
+        let client = client.clone();
+        let url = format!("{base_url}/v1/chat/completions");
+        non_stream_handles.push(tokio::spawn(async move {
+            let resp = client
+                .post(url)
+                .json(&json!({
+                    "model": "fast",
+                    "stream": false,
+                    "temperature": 0.7,
+                    "messages": [{"role": "user", "content": format!("Concurrent TUI non-stream #{i}")}]
+                }))
+                .send()
+                .await
+                .expect("non-stream request sends");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let trace_id = resp
+                .headers()
+                .get("x-llmtap-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .expect("trace id header")
+                .to_string();
+            let body: Value = resp.json().await.expect("valid JSON response");
+            assert!(body["choices"][0]["message"]["content"].is_string());
+            trace_id
+        }));
+    }
+
+    let mut expected_ids = HashSet::new();
+    for handle in stream_handles {
+        let (trace_id, first, total, chunk_count) = handle.await.expect("stream join");
+        assert!(
+            expected_ids.insert(trace_id.clone()),
+            "duplicate trace_id: {trace_id}"
+        );
+        assert!(
+            first < Duration::from_millis(350),
+            "TTFT stalled during concurrent TUI updates (trace={trace_id}, first={first:?})"
+        );
+        let tail = total.saturating_sub(first);
+        assert!(
+            tail >= Duration::from_millis(30),
+            "stream {trace_id} buffered instead of streaming incrementally (first={first:?}, total={total:?}, tail={tail:?})"
+        );
+        assert!(
+            chunk_count >= 3,
+            "expected >= 3 SSE chunks, got {chunk_count}"
+        );
+    }
+    for handle in non_stream_handles {
+        let trace_id = handle.await.expect("non-stream join");
+        assert!(expected_ids.insert(trace_id));
+    }
+
+    let overall_elapsed = overall_start.elapsed();
+    assert!(
+        overall_elapsed < Duration::from_secs(3),
+        "concurrent streams + TUI load took too long ({overall_elapsed:?})"
+    );
+
+    // Allow broadcast receiver a brief beat to drain the final non-streaming/streaming traces.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = tui_stop_tx.send(());
+    let (seen_live_ids, render_count, lagged_count) = tui_handle.await.expect("tui task join");
+
+    assert_eq!(lagged_count, 0, "TUI broadcast receiver must not lag");
+    assert!(
+        render_count >= 3,
+        "expected multiple concurrent TUI renders across tabs, got {render_count}"
+    );
+    for id in &expected_ids {
+        assert!(
+            seen_live_ids.contains(id),
+            "TUI missed live trace {id} during concurrent load"
+        );
+    }
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn streaming_does_not_starve_on_single_worker_with_large_tui_payload_render() {
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-single-worker".to_string(),
+        ttft_ms: 20,
+        tok_per_sec: 200,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock server starts");
+
+    let (proxy, state) = spawn_proxy_server_with_state(build_streaming_test_config(
+        mock.base_url(),
+        "mock-single-worker",
+    ))
+    .await
+    .expect("proxy starts");
+
+    let mut trace_rx = state.subscribe_traces();
+    let tui_state = state.clone();
+    let tui_bind = proxy.base_url();
+    let (tui_stop_tx, mut tui_stop_rx) = oneshot::channel::<()>();
+
+    let tui_handle = tokio::spawn(async move {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = TuiApp::new(
+            tui_bind,
+            CacheMode::Deterministic,
+            tui_state.router().health_snapshot(),
+        );
+        let large_id = "large-1mb-selected";
+        app.push_trace(make_large_tui_trace(large_id, 1024 * 1024));
+        // Push one newer small trace and select the 1 MiB trace at the bottom so `push_trace`
+        // keeps the 1 MiB trace pinned as selected throughout live updates.
+        app.push_trace(make_large_tui_trace("newest-small-anchor", 4096));
+        app.select_last();
+        assert_eq!(app.selected_trace().map(|t| t.id.as_str()), Some(large_id));
+
+        let mut tick = tokio::time::interval(Duration::from_millis(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let mut seen_live_ids = HashSet::new();
+        let mut render_count = 0usize;
+
+        loop {
+            tokio::select! {
+                _ = &mut tui_stop_rx => {
+                    while let Ok(trace) = trace_rx.try_recv() {
+                        seen_live_ids.insert(trace.id.clone());
+                        app.push_trace(trace);
+                    }
+                    terminal.draw(|f| app.render(f)).expect("final draw");
+                    render_count += 1;
+                    break;
+                }
+                recv_res = trace_rx.recv() => {
+                    match recv_res {
+                        Ok(trace) => {
+                            seen_live_ids.insert(trace.id.clone());
+                            app.push_trace(trace);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            for arc_trace in tui_state.recent_traces_arc() {
+                                seen_live_ids.insert(arc_trace.id.clone());
+                                app.push_trace((*arc_trace).clone());
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = tick.tick() => {
+                    let tab = if render_count.is_multiple_of(2) {
+                        DetailTab::Conversation
+                    } else {
+                        DetailTab::Tools
+                    };
+                    app.set_active_tab(tab);
+                    assert_eq!(app.selected_trace().map(|t| t.id.as_str()), Some(large_id));
+                    terminal.draw(|f| app.render(f)).expect("single-worker draw");
+                    render_count += 1;
+                }
+            }
+        }
+
+        (seen_live_ids, render_count)
+    });
+
+    let base_url = proxy.base_url();
+    let client = reqwest::Client::new();
+    let mut handles = Vec::with_capacity(4);
+    for i in 0..4usize {
+        let client = client.clone();
+        let url = format!("{base_url}/v1/chat/completions");
+        handles.push(tokio::spawn(async move {
+            let start = Instant::now();
+            let mut resp = client
+                .post(url)
+                .json(&json!({
+                    "model": "fast",
+                    "stream": true,
+                    "temperature": 0.7,
+                    "messages": [{"role": "user", "content": format!("Single-worker stream #{i}")}]
+                }))
+                .send()
+                .await
+                .expect("stream request sends");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let trace_id = resp
+                .headers()
+                .get("x-llmtap-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .expect("trace id")
+                .to_string();
+
+            let mut first: Option<Duration> = None;
+            let mut raw = Vec::new();
+            while let Some(chunk) = resp.chunk().await.expect("chunk") {
+                if !chunk.is_empty() {
+                    if first.is_none() {
+                        first = Some(start.elapsed());
+                    }
+                    raw.extend_from_slice(&chunk);
+                }
+            }
+            let total = start.elapsed();
+            let first = first.expect("first chunk");
+            let text = String::from_utf8(raw).expect("valid utf8 SSE");
+            assert!(text.contains("data: [DONE]"));
+            (trace_id, first, total)
+        }));
+    }
+
+    let mut expected_ids = HashSet::new();
+    for handle in handles {
+        let (trace_id, first, total) = handle.await.expect("stream join");
+        expected_ids.insert(trace_id.clone());
+        assert!(
+            first < Duration::from_millis(500),
+            "single-worker stream {trace_id} TTFT starved during 1 MiB TUI render (first={first:?})"
+        );
+        let tail = total.saturating_sub(first);
+        assert!(
+            tail >= Duration::from_millis(30),
+            "single-worker stream {trace_id} did not stream incrementally (first={first:?}, total={total:?}, tail={tail:?})"
+        );
+    }
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = tui_stop_tx.send(());
+    let (seen_live_ids, render_count) = tui_handle.await.expect("tui join");
+    assert!(
+        render_count >= 4,
+        "expected >= 4 single-worker renders across Conversation/Tools, got {render_count}"
+    );
+    for id in &expected_ids {
+        assert!(
+            seen_live_ids.contains(id),
+            "single-worker TUI missed trace {id}"
+        );
+    }
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
 }
