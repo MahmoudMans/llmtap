@@ -716,11 +716,7 @@ impl Storage {
                 .query_row("SELECT COUNT(*) FROM traces", [], |row| row.get(0))
                 .map_err(|err| LlmtapError::Storage(format!("failed to count traces: {err}")))?;
 
-            let db_size_bytes = if db_path == Path::new(":memory:") {
-                0
-            } else {
-                std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0)
-            };
+            let db_size_bytes = sqlite_total_disk_bytes(&db_path);
 
             Ok(CacheStats {
                 entries: u64::try_from(entries).unwrap_or(0),
@@ -756,6 +752,23 @@ impl Storage {
         })
         .await
     }
+}
+
+fn sqlite_total_disk_bytes(db_path: &Path) -> u64 {
+    if db_path == Path::new(":memory:") {
+        return 0;
+    }
+    let mut total = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        total = total.saturating_add(
+            std::fs::metadata(Path::new(&sidecar))
+                .map(|m| m.len())
+                .unwrap_or(0),
+        );
+    }
+    total
 }
 
 fn row_to_stored_trace(row: &Row<'_>) -> rusqlite::Result<StoredTrace> {

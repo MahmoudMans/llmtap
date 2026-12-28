@@ -5,7 +5,10 @@ use assert_cmd::Command;
 use llmtap::config::{
     BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget, ServerConfig,
 };
-use llmtap::{spawn_mock_server, spawn_proxy_server_with_state, MockServerConfig, TraceQuery};
+use llmtap::{
+    spawn_mock_server, spawn_proxy_server_with_state, MockServerConfig, Storage, StoredTrace,
+    TraceQuery,
+};
 use predicates::prelude::*;
 use serde_json::{json, Value};
 
@@ -1036,4 +1039,66 @@ async fn embeddings_all_mode_isolates_dimensions_and_encoding_format() {
 
     proxy.shutdown().await.expect("proxy shutdown");
     mock.shutdown().await.expect("mock shutdown");
+}
+
+#[tokio::test]
+async fn cache_stats_db_size_includes_wal_and_shm_sidecars() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("wal_stats.db");
+    let storage = Storage::open(&db_path).await.expect("open wal storage");
+
+    let big_payload = "x".repeat(24_576);
+    for i in 0..4 {
+        storage
+            .insert_trace(StoredTrace {
+                id: format!("wal-trace-{i}"),
+                ts: "2026-12-28T01:00:00Z".to_string(),
+                backend: "mock".to_string(),
+                model: "mock-wal".to_string(),
+                endpoint: "/v1/chat/completions".to_string(),
+                stream: false,
+                cache_hit: false,
+                status_code: 200,
+                ttft_ms: Some(10.0),
+                total_ms: 20.0,
+                itl_p50_ms: None,
+                itl_p95_ms: None,
+                prompt_tokens: 10,
+                completion_tokens: 20,
+                usage_estimated: false,
+                tok_per_sec: Some(50.0),
+                has_tool_calls: false,
+                request_json: format!(r#"{{"prompt":"{big_payload}"}}"#),
+                response_json: Some(format!(r#"{{"text":"{big_payload}"}}"#)),
+                assembled_text: big_payload.clone(),
+                tool_calls_json: None,
+                error_msg: None,
+            })
+            .await
+            .expect("insert trace");
+    }
+
+    let sidecar_len = |suffix: &str| {
+        let mut path = db_path.as_os_str().to_os_string();
+        path.push(suffix);
+        std::fs::metadata(std::path::Path::new(&path))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+    let db_len = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    let wal_len = sidecar_len("-wal");
+    let shm_len = sidecar_len("-shm");
+    assert!(wal_len > 0, "expected active WAL file > 0 bytes");
+
+    let stats = storage.cache_stats().await.expect("cache stats");
+    assert_eq!(
+        stats.db_size_bytes,
+        db_len + wal_len + shm_len,
+        "db_size_bytes must include -wal and -shm sidecar files"
+    );
+    assert!(
+        stats.db_size_bytes > db_len,
+        "expected db_size_bytes ({}) > base db file ({db_len})",
+        stats.db_size_bytes
+    );
 }
