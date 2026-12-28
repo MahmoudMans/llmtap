@@ -192,38 +192,142 @@ fn pretty_json_or_raw(raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
+fn fit_cell(value: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = value.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
 /// Formats stored traces into a clean aligned terminal table for `llmtap traces list`.
 pub fn format_traces_table(traces: &[StoredTrace]) -> String {
     if traces.is_empty() {
         return "No traces found.\n".to_string();
     }
 
+    struct RowCells {
+        id: String,
+        ts: String,
+        backend: String,
+        model: String,
+        status: String,
+        cache: &'static str,
+        ttft: String,
+        total: String,
+        tps: String,
+        tools: &'static str,
+        endpoint: String,
+    }
+
+    let raw_rows: Vec<RowCells> = traces
+        .iter()
+        .map(|trace| RowCells {
+            id: trace.id.clone(),
+            ts: trace.ts.chars().take(19).collect(),
+            backend: trace.backend.clone(),
+            model: trace.model.clone(),
+            status: trace.status_code.to_string(),
+            cache: if trace.cache_hit { "HIT" } else { "MISS" },
+            ttft: fmt_opt_latency(trace.ttft_ms),
+            total: fmt_opt_latency(Some(trace.total_ms)),
+            tps: fmt_opt_speed(trace.tok_per_sec),
+            tools: if trace.has_tool_calls { "yes" } else { "-" },
+            endpoint: trace.endpoint.clone(),
+        })
+        .collect();
+
+    let id_w = raw_rows
+        .iter()
+        .map(|r| r.id.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("ID".len())
+        .clamp(16, 24);
+    let ts_w = 19usize;
+    let backend_w = raw_rows
+        .iter()
+        .map(|r| r.backend.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Backend".len())
+        .clamp(8, 20);
+    let model_w = raw_rows
+        .iter()
+        .map(|r| r.model.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Model".len())
+        .clamp(12, 28);
+    let status_w = raw_rows
+        .iter()
+        .map(|r| r.status.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Status".len());
+    let cache_w = 5usize;
+    let ttft_w = raw_rows
+        .iter()
+        .map(|r| r.ttft.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(9);
+    let total_w = raw_rows
+        .iter()
+        .map(|r| r.total.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(9);
+    let tps_w = raw_rows
+        .iter()
+        .map(|r| r.tps.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(7);
+    let tools_w = 5usize;
+    let endpoint_w = raw_rows
+        .iter()
+        .map(|r| r.endpoint.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Endpoint".len());
+
+    let total_width = id_w
+        + ts_w
+        + backend_w
+        + model_w
+        + status_w
+        + cache_w
+        + ttft_w
+        + total_w
+        + tps_w
+        + tools_w
+        + endpoint_w
+        + 10;
+
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<18} {:<20} {:<10} {:<16} {:>6} {:<5} {:>9} {:>9} {:>7} {:<5} Endpoint",
+        "{:<id_w$} {:<ts_w$} {:<backend_w$} {:<model_w$} {:>status_w$} {:<cache_w$} {:>ttft_w$} {:>total_w$} {:>tps_w$} {:<tools_w$} Endpoint",
         "ID", "Timestamp", "Backend", "Model", "Status", "Cache", "TTFT", "Total", "Tok/s", "Tools"
     );
-    let _ = writeln!(out, "{}", "-".repeat(130));
+    let _ = writeln!(out, "{}", "-".repeat(total_width));
 
-    for trace in traces {
-        let ts_short: String = trace.ts.chars().take(19).collect();
-        let cache = if trace.cache_hit { "HIT" } else { "MISS" };
-        let tools = if trace.has_tool_calls { "yes" } else { "-" };
+    for row in raw_rows {
+        let id = fit_cell(&row.id, id_w);
+        let backend = fit_cell(&row.backend, backend_w);
+        let model = fit_cell(&row.model, model_w);
         let _ = writeln!(
             out,
-            "{:<18} {:<20} {:<10} {:<16} {:>6} {:<5} {:>9} {:>9} {:>7} {:<5} {}",
-            trace.id,
-            ts_short,
-            trace.backend,
-            trace.model,
-            trace.status_code,
-            cache,
-            fmt_opt_latency(trace.ttft_ms),
-            fmt_opt_latency(Some(trace.total_ms)),
-            fmt_opt_speed(trace.tok_per_sec),
-            tools,
-            trace.endpoint
+            "{id:<id_w$} {:<ts_w$} {backend:<backend_w$} {model:<model_w$} {:>status_w$} {:<cache_w$} {:>ttft_w$} {:>total_w$} {:>tps_w$} {:<tools_w$} {}",
+            row.ts, row.status, row.cache, row.ttft, row.total, row.tps, row.tools, row.endpoint
         );
     }
 
@@ -842,5 +946,142 @@ mod tests {
         assert!(diff_report.contains("--- Original Output ---"));
         assert!(diff_report.contains("original reply"));
         assert!(diff_report.contains("different reply"));
+    }
+
+    #[test]
+    fn traces_table_aligns_columns_with_long_backend_and_model_names() {
+        let make = |id: &str, backend: &str, model: &str, endpoint: &str| StoredTrace {
+            id: id.to_string(),
+            ts: "2026-12-28T01:02:03.456Z".to_string(),
+            backend: backend.to_string(),
+            model: model.to_string(),
+            endpoint: endpoint.to_string(),
+            stream: false,
+            cache_hit: false,
+            status_code: 200,
+            ttft_ms: Some(45.2),
+            total_ms: 150.7,
+            itl_p50_ms: None,
+            itl_p95_ms: None,
+            prompt_tokens: 10,
+            completion_tokens: 15,
+            usage_estimated: false,
+            tok_per_sec: Some(60.5),
+            has_tool_calls: false,
+            request_json: "{}".to_string(),
+            response_json: None,
+            assembled_text: String::new(),
+            tool_calls_json: None,
+            error_msg: None,
+        };
+
+        let overlong_model = "qwen2.5-coder:14b-instruct-q4_k_m-extra-long";
+        let utf8_model = "modèle-🚀-très-long-pour-vérifier-le-découpage-utf8";
+        let rows = vec![
+            make(
+                "short-1",
+                "fast_backend",
+                "mock-fast",
+                "/v1/chat/completions",
+            ),
+            make(
+                "medium-2",
+                "slow_backend",
+                "qwen2.5-coder:14b-q4_k_m",
+                "/v1/completions",
+            ),
+            make("long-3", "mock", overlong_model, "/v1/embeddings"),
+            make("utf8-4", "mock", utf8_model, "/v1/chat/completions"),
+        ];
+
+        let table = format_traces_table(&rows);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 6, "expected header + separator + 4 data rows");
+
+        let header = lines[0];
+        let char_pos = |line: &str, needle: &str| {
+            let byte_idx = line
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle:?} in {line:?}"));
+            line[..byte_idx].chars().count()
+        };
+        let char_end = |line: &str, needle: &str| char_pos(line, needle) + needle.chars().count();
+
+        let ts_col = char_pos(header, "Timestamp");
+        let backend_col = char_pos(header, "Backend");
+        let model_col = char_pos(header, "Model");
+        let status_end = char_end(header, "Status");
+        let cache_col = char_pos(header, "Cache");
+        let ttft_end = char_end(header, "TTFT");
+        let total_end = char_end(header, "Total");
+        let tps_end = char_end(header, "Tok/s");
+        let tools_col = char_pos(header, "Tools");
+        let endpoint_col = char_pos(header, "Endpoint");
+
+        let expected_width = lines[2..]
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(header.chars().count());
+        assert_eq!(lines[1].chars().count(), expected_width);
+
+        for row in &lines[2..] {
+            assert_eq!(
+                char_pos(row, "2026-12-28T01:02:03"),
+                ts_col,
+                "ts misaligned: {row:?}"
+            );
+            assert_eq!(
+                char_end(row, "200"),
+                status_end,
+                "status misaligned: {row:?}"
+            );
+            assert_eq!(
+                char_pos(row, "MISS"),
+                cache_col,
+                "cache misaligned: {row:?}"
+            );
+            assert_eq!(
+                char_end(row, "45.2ms"),
+                ttft_end,
+                "ttft misaligned: {row:?}"
+            );
+            assert_eq!(
+                char_end(row, "150.7ms"),
+                total_end,
+                "total misaligned: {row:?}"
+            );
+            assert_eq!(char_end(row, "60.5"), tps_end, "tok/s misaligned: {row:?}");
+            assert_eq!(
+                row.chars().nth(tools_col),
+                Some('-'),
+                "tools misaligned at col {tools_col}: {row:?}"
+            );
+            assert_eq!(
+                char_pos(row, "/v1/"),
+                endpoint_col,
+                "endpoint misaligned: {row:?}"
+            );
+        }
+
+        assert_eq!(char_pos(lines[2], "fast_backend"), backend_col);
+        assert_eq!(char_pos(lines[3], "slow_backend"), backend_col);
+        assert_eq!(char_pos(lines[3], "qwen2.5-coder:14b-q4_k_m"), model_col);
+
+        let expected_truncated =
+            format!("{}…", overlong_model.chars().take(27).collect::<String>());
+        assert_eq!(expected_truncated.chars().count(), 28);
+        assert!(
+            lines[4].contains(&expected_truncated),
+            "expected truncated overlong model {expected_truncated:?} in {:?}",
+            lines[4]
+        );
+        let expected_utf8 = format!("{}…", utf8_model.chars().take(27).collect::<String>());
+        assert!(
+            lines[5].contains(&expected_utf8),
+            "expected truncated utf8 model {expected_utf8:?} in {:?}",
+            lines[5]
+        );
     }
 }

@@ -169,17 +169,32 @@ async fn cli_traces_list_show_and_export_end_to_end() {
     let bin = env!("CARGO_BIN_EXE_llmtap");
 
     // `traces list` tabular output
-    Command::new(bin)
+    let list_out = Command::new(bin)
         .args(["traces", "list", "--db-path", &db_arg])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("ID"))
-        .stdout(predicate::str::contains(&miss_id))
-        .stdout(predicate::str::contains(&hit_id))
-        .stdout(predicate::str::contains(&tool_id))
-        .stdout(predicate::str::contains("HIT"))
-        .stdout(predicate::str::contains("MISS"))
-        .stdout(predicate::str::contains("yes"));
+        .output()
+        .expect("traces list output");
+    assert!(list_out.status.success());
+    let list_stdout = String::from_utf8(list_out.stdout).expect("utf8 traces list");
+    assert!(list_stdout.contains("ID"));
+    assert!(list_stdout.contains(&miss_id));
+    assert!(list_stdout.contains(&hit_id));
+    assert!(list_stdout.contains(&tool_id));
+    assert!(list_stdout.contains("HIT"));
+    assert!(list_stdout.contains("MISS"));
+    assert!(list_stdout.contains("yes"));
+    let list_lines: Vec<&str> = list_stdout.lines().collect();
+    assert_eq!(list_lines.len(), 5, "header + separator + 3 traces");
+    let endpoint_col = list_lines[0]
+        .find("Endpoint")
+        .map(|i| list_lines[0][..i].chars().count())
+        .expect("Endpoint header");
+    for row in &list_lines[2..] {
+        let row_endpoint_col = row
+            .find("/v1/")
+            .map(|i| row[..i].chars().count())
+            .expect("row endpoint");
+        assert_eq!(row_endpoint_col, endpoint_col, "misaligned row: {row:?}");
+    }
 
     // `traces list --limit 1 --json`
     let limit_out = Command::new(bin)
