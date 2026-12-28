@@ -354,7 +354,12 @@ impl ModelMetrics {
         } else {
             0.0
         };
-        ((baseline_ms_total - self.cache_hit_total_ms_sum).max(0.0)) / 1000.0
+        let saved_ms = (baseline_ms_total - self.cache_hit_total_ms_sum).max(0.0);
+        if saved_ms.is_finite() {
+            saved_ms / 1000.0
+        } else {
+            0.0
+        }
     }
 
     fn snapshot(&self, global_avg_inference_ms: Option<f64>) -> ModelMetricsSnapshot {
@@ -821,5 +826,19 @@ mod tests {
         }
         assert!(tracker.models().len() <= MAX_TRACKED_MODELS + 1);
         assert!(tracker.model_metrics(OVERFLOW_MODEL_BUCKET).is_some());
+    }
+
+    #[test]
+    fn handles_extreme_f64_overflow_without_nan_or_inf() {
+        let mut tracker = MetricsTracker::new();
+        tracker.record_sample(sample_inference("huge", 10.0, f64::MAX / 2.0, 50.0));
+        tracker.record_sample(sample_hit("huge", 1.0, 10));
+        tracker.record_sample(sample_hit("huge", 1.0, 10));
+        tracker.record_sample(sample_hit("huge", 1.0, 10));
+        let saved = tracker.estimated_saved_secs();
+        assert!(
+            saved.is_finite() && saved >= 0.0,
+            "expected finite non-negative saved secs, got {saved}"
+        );
     }
 }

@@ -102,10 +102,11 @@ impl From<StoredTrace> for CompletedTrace {
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
 
+        let is_ok_stream = trace.stream && trace.status_code < 400;
         let mut response_headers = vec![
             (
                 header::CONTENT_TYPE.as_str().to_string(),
-                if trace.stream {
+                if is_ok_stream {
                     "text/event-stream; charset=utf-8".to_string()
                 } else {
                     "application/json".to_string()
@@ -124,7 +125,7 @@ impl From<StoredTrace> for CompletedTrace {
             ),
         ];
         if !trace.stream {
-            if let Some(ttft) = trace.ttft_ms {
+            if let Some(ttft) = trace.ttft_ms.filter(|v| v.is_finite() && *v >= 0.0) {
                 response_headers.push((
                     HEADER_TTFT_MS.to_string(),
                     format!("{}", ttft.round() as u64),
@@ -132,7 +133,7 @@ impl From<StoredTrace> for CompletedTrace {
             }
         }
 
-        let saw_done = trace.stream && trace.error_msg.is_none();
+        let saw_done = is_ok_stream && trace.error_msg.is_none();
         Self {
             id: trace.id,
             ts: trace.ts,
@@ -417,7 +418,13 @@ impl ProxyState {
             obj.insert("model".to_string(), Value::String(resolved_model.clone()));
         }
 
-        let endpoint = if trace.endpoint.starts_with('/') {
+        let endpoint = if trace.endpoint.starts_with('/')
+            && !trace.endpoint.starts_with("//")
+            && !trace
+                .endpoint
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
             trace.endpoint.as_str()
         } else {
             "/v1/chat/completions"
@@ -633,20 +640,89 @@ impl ProxyState {
                 saw_done: summary.saw_done,
             }
         } else {
-            let body_timeout = timeout
-                .saturating_sub(req_start.elapsed())
-                .max(Duration::from_millis(1));
-            let resp_bytes = tokio::time::timeout(body_timeout, upstream_resp.bytes())
-                .await
-                .map_err(|_| {
-                    LlmtapError::UpstreamTimeout(format!(
-                        "replay body timed out after {}ms",
-                        timeout.as_millis()
-                    ))
-                })?
-                .map_err(|err| {
-                    LlmtapError::UpstreamTransport(format!("replay body read failed: {err}"))
-                })?;
+            let mut resp_bytes = Vec::new();
+            let mut body_stream = upstream_resp.bytes_stream();
+            let mut body_err: Option<(u16, LlmtapError)> = None;
+            let deadline = req_start + timeout;
+
+            loop {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or(Duration::ZERO);
+                if remaining.is_zero() {
+                    let msg = format!("replay body timed out after {}ms", timeout.as_millis());
+                    body_err = Some((504, LlmtapError::UpstreamTimeout(msg)));
+                    break;
+                }
+                match tokio::time::timeout(remaining, body_stream.next()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        if resp_bytes.len().saturating_add(chunk.len()) > MAX_REQUEST_BODY_BYTES {
+                            let msg = format!(
+                                "replay response body exceeded {} byte limit",
+                                MAX_REQUEST_BODY_BYTES
+                            );
+                            body_err = Some((502, LlmtapError::UpstreamTransport(msg)));
+                            break;
+                        }
+                        resp_bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(Some(Err(err))) => {
+                        let is_timeout = err.is_timeout();
+                        let msg = format!("replay body read failed: {err}");
+                        let mapped = if is_timeout {
+                            (504, LlmtapError::UpstreamTimeout(msg))
+                        } else {
+                            (502, LlmtapError::UpstreamTransport(msg))
+                        };
+                        body_err = Some(mapped);
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        let msg = format!("replay body timed out after {}ms", timeout.as_millis());
+                        body_err = Some((504, LlmtapError::UpstreamTimeout(msg)));
+                        break;
+                    }
+                }
+            }
+
+            if let Some((err_status, err)) = body_err {
+                self.router.mark_unhealthy(&backend.name);
+                let failed = CompletedTrace {
+                    id: new_trace_id,
+                    ts: Utc::now().to_rfc3339(),
+                    backend: backend.name,
+                    model: resolved_model,
+                    endpoint: endpoint.to_string(),
+                    stream: wants_stream,
+                    cache_hit: false,
+                    status_code: err_status,
+                    ttft_ms: None,
+                    total_ms: req_start.elapsed().as_secs_f64() * 1000.0,
+                    itl_p50_ms: None,
+                    itl_p95_ms: None,
+                    prompt_tokens: estimate_tokens_from_bytes(prompt_bytes),
+                    completion_tokens: 0,
+                    usage_estimated: true,
+                    tok_per_sec: None,
+                    has_tool_calls: false,
+                    request_json,
+                    response_json: None,
+                    assembled_text: String::new(),
+                    tool_calls: Vec::new(),
+                    tool_calls_json: None,
+                    error_msg: Some(err.to_string()),
+                    request_headers,
+                    response_headers: Vec::new(),
+                    raw_sse_chunks: Vec::new(),
+                    raw_sse_truncated: false,
+                    malformed_sse_chunks: 0,
+                    saw_done: false,
+                };
+                let _ = self.storage.insert_trace(StoredTrace::from(&failed)).await;
+                self.record_trace(failed);
+                return Err(err);
+            }
 
             let elapsed = req_start.elapsed();
             let total_ms = elapsed.as_secs_f64() * 1000.0;
@@ -1914,13 +1990,16 @@ fn capture_response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
         .map(|(name, value)| {
-            (
-                name.as_str().to_string(),
+            let key = name.as_str().to_string();
+            let val = if key == "set-cookie" {
+                "[REDACTED]".to_string()
+            } else {
                 value
                     .to_str()
                     .map(str::to_owned)
-                    .unwrap_or_else(|_| "<binary>".to_string()),
-            )
+                    .unwrap_or_else(|_| "<binary>".to_string())
+            };
+            (key, val)
         })
         .collect()
 }

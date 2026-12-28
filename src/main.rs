@@ -96,7 +96,7 @@ impl<S: Subscriber> Layer<S> for JsonlStdoutLayer {
             Value::String(meta.target().to_string()),
         );
         for (k, v) in visitor.fields {
-            obj.insert(k, v);
+            obj.entry(k).or_insert(v);
         }
 
         if let Ok(mut line) = serde_json::to_string(&Value::Object(obj)) {
