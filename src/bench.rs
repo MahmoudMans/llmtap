@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -7,6 +8,7 @@ use reqwest::header;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::cli::BenchArgs;
 use crate::error::{LlmtapError, Result};
 use crate::router::{compute_prompt_bytes, join_url};
 use crate::sse::{
@@ -766,6 +768,280 @@ pub async fn execute_benchmark(
     })
 }
 
+fn fmt_opt_ms(v: Option<f64>) -> String {
+    v.map(|ms| format!("{ms:.1}ms"))
+        .unwrap_or_else(|| "n/a".to_string())
+}
+
+fn fmt_opt_tps(v: Option<f64>) -> String {
+    v.map(|tps| format!("{tps:.1}"))
+        .unwrap_or_else(|| "n/a".to_string())
+}
+
+fn fmt_opt_rate(rate: Option<f64>, passed: Option<usize>, total: Option<usize>) -> String {
+    match (rate, passed, total) {
+        (Some(r), Some(p), Some(t)) => format!("{:.1}% ({p}/{t})", r * 100.0),
+        (Some(r), _, _) => format!("{:.1}%", r * 100.0),
+        _ => "n/a".to_string(),
+    }
+}
+
+fn format_sample_output(text: &str, tool_calls: &[AssembledToolCall]) -> String {
+    let mut parts = Vec::new();
+    if !text.trim().is_empty() {
+        parts.push(text.trim().to_string());
+    }
+    for tc in tool_calls {
+        let status = if tc.arguments_valid_json {
+            ""
+        } else {
+            " [invalid JSON]"
+        };
+        parts.push(format!(
+            "tool_call {}({}){}",
+            tc.function.name, tc.function.arguments, status
+        ));
+    }
+    if parts.is_empty() {
+        "(empty)".to_string()
+    } else {
+        parts.join("\n")
+    }
+}
+
+fn escape_md_cell(raw: &str) -> String {
+    raw.replace('\r', "")
+        .replace('|', "\\|")
+        .replace('\n', "<br>")
+}
+
+/// Formats a crisp aligned terminal summary table across all benchmark targets.
+pub fn format_terminal_summary(report: &BenchReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "llmtap A/B Benchmark Summary ({} prompt(s), warmup={}, runs={})",
+        report.prompts.len(),
+        report.warmup,
+        report.runs_per_prompt
+    );
+    let _ = writeln!(
+        out,
+        "{:<14} {:<18} {:>9} {:>9} {:>9} {:>10} {:>13} {:>14} {:>14} {:>7}",
+        "Target",
+        "Model",
+        "TTFT p50",
+        "TTFT p95",
+        "Tok/s",
+        "Total p50",
+        "Avg Len",
+        "JSON Pass",
+        "Tool Pass",
+        "OK"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(126));
+
+    for target in &report.targets {
+        let avg_len = format!(
+            "{:.0}c/{:.0}t",
+            target.avg_completion_chars, target.avg_completion_tokens
+        );
+        let json_pass = fmt_opt_rate(
+            target.json_pass_rate,
+            Some(target.json_checks_passed),
+            Some(target.json_checks_total),
+        );
+        let tool_pass = fmt_opt_rate(
+            target.tool_pass_rate,
+            Some(target.tool_checks_passed),
+            Some(target.tool_checks_total),
+        );
+        let ok = format!("{}/{}", target.successful_runs, target.total_runs);
+
+        let _ = writeln!(
+            out,
+            "{:<14} {:<18} {:>9} {:>9} {:>9} {:>10} {:>13} {:>14} {:>14} {:>7}",
+            target.name,
+            target.model,
+            fmt_opt_ms(target.median_ttft_ms),
+            fmt_opt_ms(target.p95_ttft_ms),
+            fmt_opt_tps(target.median_tok_per_sec),
+            fmt_opt_ms(target.median_total_ms),
+            avg_len,
+            json_pass,
+            tool_pass,
+            ok,
+        );
+    }
+
+    out
+}
+
+/// Renders a Markdown comparison report including summary metrics and side-by-side prompt outputs.
+pub fn render_markdown_report(report: &BenchReport) -> String {
+    let mut md = String::new();
+    let _ = writeln!(md, "# llmtap A/B Benchmark Report\n");
+    let _ = writeln!(md, "- **Generated at**: `{}`", report.generated_at);
+    let _ = writeln!(md, "- **Prompts suite**: `{}`", report.prompts_source);
+    let _ = writeln!(
+        md,
+        "- **Warmup / Measured runs**: `{} / {}`\n",
+        report.warmup, report.runs_per_prompt
+    );
+
+    let _ = writeln!(md, "## Summary Comparison\n");
+    let _ = writeln!(
+        md,
+        "| Target | Model | Median TTFT | p95 TTFT | Median tok/s | Median Total | Avg Length (chars / tok) | JSON Pass Rate | Tool Pass Rate | Runs OK |"
+    );
+    let _ = writeln!(
+        md,
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+    for t in &report.targets {
+        let json_pass = fmt_opt_rate(
+            t.json_pass_rate,
+            Some(t.json_checks_passed),
+            Some(t.json_checks_total),
+        );
+        let tool_pass = fmt_opt_rate(
+            t.tool_pass_rate,
+            Some(t.tool_checks_passed),
+            Some(t.tool_checks_total),
+        );
+        let _ = writeln!(
+            md,
+            "| {} | `{}` | {} | {} | {} | {} | {:.1} / {:.1} | {} | {} | {}/{} |",
+            escape_md_cell(&t.name),
+            t.model.replace('`', "\\`"),
+            fmt_opt_ms(t.median_ttft_ms),
+            fmt_opt_ms(t.p95_ttft_ms),
+            fmt_opt_tps(t.median_tok_per_sec),
+            fmt_opt_ms(t.median_total_ms),
+            t.avg_completion_chars,
+            t.avg_completion_tokens,
+            json_pass,
+            tool_pass,
+            t.successful_runs,
+            t.total_runs,
+        );
+    }
+
+    let _ = writeln!(md, "\n## Side-by-Side Prompt Outputs\n");
+    for prompt in &report.prompts {
+        let _ = writeln!(md, "### `{}`\n", prompt.prompt_id);
+        let _ = writeln!(md, "> {}\n", prompt.prompt_preview.replace('\n', " "));
+        let mut checks = Vec::new();
+        if prompt.expect_json {
+            checks.push("`expect_json: true`".to_string());
+        }
+        if let Some(ref tool) = prompt.expect_tool {
+            checks.push(format!("`expect_tool: {tool}`"));
+        }
+        if !checks.is_empty() {
+            let _ = writeln!(md, "Checks: {}\n", checks.join(", "));
+        }
+
+        // Per-prompt metrics table
+        let _ = writeln!(
+            md,
+            "| Target | Model | Median TTFT | p95 TTFT | Median tok/s | Median Total | JSON Pass | Tool Pass |"
+        );
+        let _ = writeln!(
+            md,
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+        );
+        for res in &prompt.results {
+            let _ = writeln!(
+                md,
+                "| {} | `{}` | {} | {} | {} | {} | {} | {} |",
+                escape_md_cell(&res.target_name),
+                res.model.replace('`', "\\`"),
+                fmt_opt_ms(res.median_ttft_ms),
+                fmt_opt_ms(res.p95_ttft_ms),
+                fmt_opt_tps(res.median_tok_per_sec),
+                fmt_opt_ms(res.median_total_ms),
+                fmt_opt_rate(res.json_pass_rate, None, None),
+                fmt_opt_rate(res.tool_pass_rate, None, None),
+            );
+        }
+
+        // Side-by-side outputs table
+        let _ = writeln!(md);
+        let headers: Vec<String> = prompt
+            .results
+            .iter()
+            .map(|r| format!("{} (`{}`)", escape_md_cell(&r.target_name), r.model))
+            .collect();
+        let sep: Vec<&str> = prompt.results.iter().map(|_| "---").collect();
+        let outputs: Vec<String> = prompt
+            .results
+            .iter()
+            .map(|r| {
+                escape_md_cell(&format_sample_output(
+                    &r.sample_output,
+                    &r.sample_tool_calls,
+                ))
+            })
+            .collect();
+
+        let _ = writeln!(md, "| {} |", headers.join(" | "));
+        let _ = writeln!(md, "| {} |", sep.join(" | "));
+        let _ = writeln!(md, "| {} |\n", outputs.join(" | "));
+    }
+
+    md
+}
+
+/// Writes optional Markdown and JSON benchmark reports to disk, creating parent directories if
+/// needed.
+pub fn write_reports(
+    report: &BenchReport,
+    out_md: Option<&Path>,
+    out_json: Option<&Path>,
+) -> Result<()> {
+    if let Some(path) = out_md {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, render_markdown_report(report))?;
+    }
+
+    if let Some(path) = out_json {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let json = serde_json::to_string_pretty(report)?;
+        std::fs::write(path, json)?;
+    }
+
+    Ok(())
+}
+
+/// CLI entrypoint for `llmtap bench`.
+pub async fn run_bench(args: BenchArgs) -> Result<BenchReport> {
+    let prompts = load_prompts_jsonl(&args.prompts)?;
+    let targets = parse_targets(&args.target)?;
+    let source = args.prompts.display().to_string();
+
+    let report = execute_benchmark(&prompts, &targets, args.warmup, args.runs, source).await?;
+    print!("{}", format_terminal_summary(&report));
+
+    write_reports(&report, args.out_md.as_deref(), args.out_json.as_deref())?;
+    if let Some(ref md_path) = args.out_md {
+        println!("Saved Markdown report: {}", md_path.display());
+    }
+    if let Some(ref json_path) = args.out_json {
+        println!("Saved JSON report:     {}", json_path.display());
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,5 +1205,108 @@ mod tests {
         assert_eq!(summary.json_checks_total, 2);
         assert_eq!(summary.json_pass_rate, Some(0.5));
         assert_eq!(summary.tool_pass_rate, None);
+    }
+
+    #[test]
+    fn renders_terminal_summary_and_markdown_with_side_by_side_escaping() {
+        let report = BenchReport {
+            generated_at: "2026-12-28T00:00:00Z".to_string(),
+            prompts_source: "examples/prompts.jsonl".to_string(),
+            warmup: 1,
+            runs_per_prompt: 2,
+            targets: vec![
+                TargetSummary {
+                    name: "fast".to_string(),
+                    base_url: "http://127.0.0.1:11435".to_string(),
+                    model: "mock-fast".to_string(),
+                    total_runs: 2,
+                    successful_runs: 2,
+                    failed_runs: 0,
+                    median_ttft_ms: Some(52.3),
+                    p95_ttft_ms: Some(58.0),
+                    median_tok_per_sec: Some(75.2),
+                    median_total_ms: Some(180.4),
+                    avg_completion_chars: 42.0,
+                    avg_completion_tokens: 11.0,
+                    json_checks_passed: 2,
+                    json_checks_total: 2,
+                    json_pass_rate: Some(1.0),
+                    tool_checks_passed: 0,
+                    tool_checks_total: 0,
+                    tool_pass_rate: None,
+                },
+                TargetSummary {
+                    name: "slow".to_string(),
+                    base_url: "http://127.0.0.1:11436".to_string(),
+                    model: "mock-slow".to_string(),
+                    total_runs: 2,
+                    successful_runs: 2,
+                    failed_runs: 0,
+                    median_ttft_ms: Some(154.0),
+                    p95_ttft_ms: Some(160.0),
+                    median_tok_per_sec: Some(30.1),
+                    median_total_ms: Some(410.0),
+                    avg_completion_chars: 42.0,
+                    avg_completion_tokens: 11.0,
+                    json_checks_passed: 1,
+                    json_checks_total: 2,
+                    json_pass_rate: Some(0.5),
+                    tool_checks_passed: 0,
+                    tool_checks_total: 0,
+                    tool_pass_rate: None,
+                },
+            ],
+            prompts: vec![PromptComparison {
+                prompt_id: "pipe_test".to_string(),
+                prompt_preview: "Return a | b across two lines".to_string(),
+                expect_json: true,
+                expect_tool: None,
+                results: vec![
+                    PromptTargetResult {
+                        target_name: "fast".to_string(),
+                        model: "mock-fast".to_string(),
+                        median_ttft_ms: Some(52.3),
+                        p95_ttft_ms: Some(58.0),
+                        median_tok_per_sec: Some(75.2),
+                        median_total_ms: Some(180.4),
+                        avg_completion_chars: 12.0,
+                        avg_completion_tokens: 3.0,
+                        json_pass_rate: Some(1.0),
+                        tool_pass_rate: None,
+                        sample_output: "line1 | col2\nline2".to_string(),
+                        sample_tool_calls: Vec::new(),
+                        runs: Vec::new(),
+                    },
+                    PromptTargetResult {
+                        target_name: "slow".to_string(),
+                        model: "mock-slow".to_string(),
+                        median_ttft_ms: Some(154.0),
+                        p95_ttft_ms: Some(160.0),
+                        median_tok_per_sec: Some(30.1),
+                        median_total_ms: Some(410.0),
+                        avg_completion_chars: 12.0,
+                        avg_completion_tokens: 3.0,
+                        json_pass_rate: Some(0.5),
+                        tool_pass_rate: None,
+                        sample_output: "slow output".to_string(),
+                        sample_tool_calls: Vec::new(),
+                        runs: Vec::new(),
+                    },
+                ],
+            }],
+        };
+
+        let term = format_terminal_summary(&report);
+        assert!(term.contains("fast"));
+        assert!(term.contains("mock-fast"));
+        assert!(term.contains("100.0% (2/2)"));
+        assert!(term.contains("50.0% (1/2)"));
+
+        let md = render_markdown_report(&report);
+        assert!(md.contains("# llmtap A/B Benchmark Report"));
+        assert!(md.contains("## Summary Comparison"));
+        assert!(md.contains("## Side-by-Side Prompt Outputs"));
+        assert!(md.contains("line1 \\| col2<br>line2"));
+        assert!(md.contains("slow output"));
     }
 }

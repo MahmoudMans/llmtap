@@ -6,8 +6,8 @@ use clap::Parser;
 use llmtap::cli::{CacheCommand, Cli, Commands};
 use llmtap::config::DEFAULT_DB_PATH;
 use llmtap::{
-    install_terminal_panic_hook, restore_terminal, run_mock_server, run_proxy_server, Config,
-    LlmtapError, Result, Storage,
+    install_terminal_panic_hook, restore_terminal, run_bench, run_mock_server, run_proxy_server,
+    Config, LlmtapError, Result, Storage,
 };
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
@@ -163,9 +163,7 @@ async fn run(cli: Cli) -> Result<()> {
             run_proxy_server(config, args.headless).await
         }
         Commands::MockServer(args) => run_mock_server(args.into()).await,
-        Commands::Bench(_) => Err(LlmtapError::NotImplemented(
-            "llmtap bench is scheduled for Milestone 6".to_string(),
-        )),
+        Commands::Bench(args) => run_bench(args).await.map(|_| ()),
         Commands::Traces(_) => Err(LlmtapError::NotImplemented(
             "llmtap traces is scheduled for Milestone 7".to_string(),
         )),

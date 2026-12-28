@@ -10,6 +10,12 @@ pub mod sse;
 pub mod storage;
 pub mod tui;
 
+pub use bench::{
+    execute_benchmark, format_terminal_summary, load_prompts_jsonl, parse_prompts_jsonl,
+    parse_target_spec, parse_targets, render_markdown_report, run_bench, validate_json_output,
+    validate_tool_call, write_reports, BenchPrompt, BenchReport, BenchRunResult, BenchTarget,
+    PromptComparison, PromptTargetResult, TargetSummary,
+};
 pub use config::{BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget};
 pub use error::{LlmtapError, Result};
 pub use metrics::{
