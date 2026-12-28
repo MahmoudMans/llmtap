@@ -14,6 +14,7 @@ pub const DEFAULT_MAX_ENTRIES: usize = 5000;
 pub const DEFAULT_TTL_SECS: u64 = 604_800;
 pub const DEFAULT_HEALTH_PATH: &str = "/health";
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_BACKEND_TIMEOUT_MS: u64 = 86_400_000;
 pub const DEFAULT_CONFIG_FILE: &str = "./llmtap.toml";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
@@ -177,6 +178,27 @@ pub fn validate_bind_addr(bind: &str, allow_lan: bool) -> Result<SocketAddr> {
     Ok(addr)
 }
 
+fn has_non_empty_http_host(base_url: &str) -> bool {
+    let Some(rest) = base_url
+        .strip_prefix("http://")
+        .or_else(|| base_url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if host_port.starts_with('[') {
+        if let Some(close) = host_port.find(']') {
+            let inner = &host_port[1..close];
+            let after = &host_port[close + 1..];
+            return !inner.trim().is_empty() && (after.is_empty() || after.starts_with(':'));
+        }
+        return false;
+    }
+    let host = host_port.split(':').next().unwrap_or("");
+    !host.trim().is_empty() && !host.chars().any(char::is_whitespace)
+}
+
 impl Config {
     pub fn from_toml_str(s: &str) -> Result<Self> {
         toml::from_str(s).map_err(|err| LlmtapError::Config(format!("invalid TOML config: {err}")))
@@ -233,7 +255,11 @@ impl Config {
 
     pub fn validate(&self) -> Result<SocketAddr> {
         let addr = validate_bind_addr(&self.server.bind, self.server.allow_lan)?;
+        self.validate_backends_and_routes()?;
+        Ok(addr)
+    }
 
+    pub fn validate_backends_and_routes(&self) -> Result<()> {
         if self.backends.is_empty() {
             return Err(LlmtapError::Config(
                 "at least one backend must be configured".to_string(),
@@ -258,6 +284,18 @@ impl Config {
                 return Err(LlmtapError::Config(format!(
                     "backend '{}' base_url '{}' must start with http:// or https://",
                     backend.name, backend.base_url
+                )));
+            }
+            if !has_non_empty_http_host(&backend.base_url) {
+                return Err(LlmtapError::Config(format!(
+                    "backend '{}' base_url '{}' must include a non-empty host",
+                    backend.name, backend.base_url
+                )));
+            }
+            if backend.timeout_ms == 0 || backend.timeout_ms > MAX_BACKEND_TIMEOUT_MS {
+                return Err(LlmtapError::Config(format!(
+                    "backend '{}' timeout_ms {} must be between 1 and {MAX_BACKEND_TIMEOUT_MS}",
+                    backend.name, backend.timeout_ms
                 )));
             }
         }
@@ -321,7 +359,7 @@ impl Config {
             }
         }
 
-        Ok(addr)
+        Ok(())
     }
 }
 
@@ -458,5 +496,52 @@ max_prompt_chars = 600
             .expect("parses")
             .validate()
             .is_err());
+    }
+
+    #[test]
+    fn validation_rejects_invalid_timeouts_and_empty_host_urls() {
+        let mut zero_timeout = Config::default();
+        zero_timeout.backends[0].timeout_ms = 0;
+        assert!(zero_timeout.validate().is_err());
+        assert!(zero_timeout.validate_backends_and_routes().is_err());
+
+        let mut excessive_timeout = Config::default();
+        excessive_timeout.backends[0].timeout_ms = MAX_BACKEND_TIMEOUT_MS + 1;
+        assert!(excessive_timeout.validate().is_err());
+        assert!(excessive_timeout.validate_backends_and_routes().is_err());
+
+        let mut boundary_timeout = Config::default();
+        boundary_timeout.backends[0].timeout_ms = MAX_BACKEND_TIMEOUT_MS;
+        assert!(boundary_timeout.validate().is_ok());
+
+        for bad_url in [
+            "http://",
+            "https://",
+            "http:///path",
+            "https:///v1",
+            "http://:8080",
+            "http://[]",
+        ] {
+            let mut cfg = Config::default();
+            cfg.backends[0].base_url = bad_url.to_string();
+            assert!(
+                cfg.validate().is_err(),
+                "expected validate() to reject {bad_url}"
+            );
+            assert!(
+                cfg.validate_backends_and_routes().is_err(),
+                "expected validate_backends_and_routes() to reject {bad_url}"
+            );
+        }
+
+        let mut ipv6_cfg = Config::default();
+        ipv6_cfg.backends[0].base_url = "http://[::1]:11434".to_string();
+        assert!(ipv6_cfg.validate_backends_and_routes().is_ok());
+
+        // validate_backends_and_routes works independently of bind address guard.
+        let mut non_loopback_bind = Config::default();
+        non_loopback_bind.server.bind = "0.0.0.0:8080".to_string();
+        assert!(non_loopback_bind.validate().is_err());
+        assert!(non_loopback_bind.validate_backends_and_routes().is_ok());
     }
 }

@@ -1,6 +1,6 @@
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc};
 
 use chrono::Utc;
 use clap::Parser;
@@ -78,7 +78,29 @@ impl Visit for JsonFieldVisitor {
     }
 }
 
-struct JsonlStdoutLayer;
+struct JsonlStdoutLayer {
+    tx: mpsc::SyncSender<String>,
+}
+
+impl JsonlStdoutLayer {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::sync_channel::<String>(1024);
+        let _ = std::thread::Builder::new()
+            .name("llmtap-log-writer".to_string())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let stdout = std::io::stdout();
+                    let mut lock = stdout.lock();
+                    let _ = lock.write_all(first.as_bytes());
+                    while let Ok(more) = rx.try_recv() {
+                        let _ = lock.write_all(more.as_bytes());
+                    }
+                    let _ = lock.flush();
+                }
+            });
+        Self { tx }
+    }
+}
 
 impl<S: Subscriber> Layer<S> for JsonlStdoutLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
@@ -102,10 +124,7 @@ impl<S: Subscriber> Layer<S> for JsonlStdoutLayer {
 
         if let Ok(mut line) = serde_json::to_string(&Value::Object(obj)) {
             line.push('\n');
-            let stdout = std::io::stdout();
-            let mut lock = stdout.lock();
-            let _ = lock.write_all(line.as_bytes());
-            let _ = lock.flush();
+            let _ = self.tx.try_send(line);
         }
     }
 }
@@ -117,7 +136,7 @@ fn default_env_filter(default_level: &str) -> EnvFilter {
 fn init_headless_jsonl_tracing() {
     let _ = tracing_subscriber::registry()
         .with(default_env_filter("info"))
-        .with(JsonlStdoutLayer)
+        .with(JsonlStdoutLayer::new())
         .try_init();
 }
 
@@ -152,26 +171,36 @@ async fn main() {
     }
 }
 
-fn resolve_config_and_db_path(
-    config_path: Option<&Path>,
+async fn load_config_blocking(config_path: Option<PathBuf>) -> Result<Config> {
+    tokio::task::spawn_blocking(move || Config::load(config_path.as_deref()))
+        .await
+        .map_err(|err| LlmtapError::Config(format!("failed to join config load task: {err}")))?
+}
+
+async fn resolve_config_and_db_path(
+    config_path: Option<PathBuf>,
     db_path: Option<PathBuf>,
 ) -> Result<(Config, PathBuf)> {
-    let config = match config_path {
-        Some(path) => Config::load(Some(path))?,
-        None => match Config::load(None) {
-            Ok(cfg) => cfg,
-            Err(err) if db_path.is_none() => return Err(err),
-            Err(_) => Config::default(),
-        },
-    };
-    let resolved_db = db_path.unwrap_or_else(|| config.cache.db_path.clone());
-    Ok((config, resolved_db))
+    tokio::task::spawn_blocking(move || {
+        let config = match config_path {
+            Some(path) => Config::load(Some(&path))?,
+            None => match Config::load(None) {
+                Ok(cfg) => cfg,
+                Err(err) if db_path.is_none() => return Err(err),
+                Err(_) => Config::default(),
+            },
+        };
+        let resolved_db = db_path.unwrap_or_else(|| config.cache.db_path.clone());
+        Ok((config, resolved_db))
+    })
+    .await
+    .map_err(|err| LlmtapError::Config(format!("failed to join config load task: {err}")))?
 }
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Serve(args) => {
-            let mut config = Config::load(args.config.as_deref())?;
+            let mut config = load_config_blocking(args.config).await?;
             config.apply_cli_overrides(args.bind, args.cache, args.allow_lan, args.db_path);
             run_proxy_server(config, args.headless).await
         }
@@ -186,7 +215,7 @@ async fn run(cli: Cli) -> Result<()> {
                 config,
                 db_path,
             } => {
-                let (_cfg, path) = resolve_config_and_db_path(config.as_deref(), db_path)?;
+                let (_cfg, path) = resolve_config_and_db_path(config, db_path).await?;
                 let storage = Storage::open(&path).await?;
                 let traces = storage
                     .list_traces(TraceQuery {
@@ -207,7 +236,7 @@ async fn run(cli: Cli) -> Result<()> {
                 config,
                 db_path,
             } => {
-                let (_cfg, path) = resolve_config_and_db_path(config.as_deref(), db_path)?;
+                let (_cfg, path) = resolve_config_and_db_path(config, db_path).await?;
                 let storage = Storage::open(&path).await?;
                 let trace = storage.get_trace(&trace_id).await?.ok_or_else(|| {
                     LlmtapError::NotFound(format!("trace '{trace_id}' not found"))
@@ -221,7 +250,7 @@ async fn run(cli: Cli) -> Result<()> {
                 config,
                 db_path,
             } => {
-                let (cfg, path) = resolve_config_and_db_path(config.as_deref(), db_path)?;
+                let (cfg, path) = resolve_config_and_db_path(config, db_path).await?;
                 let storage = Storage::open(&path).await?;
                 let stored = storage.get_trace(&trace_id).await?.ok_or_else(|| {
                     LlmtapError::NotFound(format!("trace '{trace_id}' not found"))
@@ -235,7 +264,8 @@ async fn run(cli: Cli) -> Result<()> {
             }
         },
         Commands::Replay(args) => {
-            let mut config = Config::load(args.config.as_deref())?;
+            let mut config = load_config_blocking(args.config).await?;
+            config.validate_backends_and_routes()?;
             if let Some(db_path) = args.db_path {
                 config.cache.db_path = db_path;
             }
@@ -253,7 +283,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Commands::Cache(cache_args) => match cache_args.command {
             CacheCommand::Stats { config, db_path } => {
-                let (_cfg, path) = resolve_config_and_db_path(config.as_deref(), db_path)?;
+                let (_cfg, path) = resolve_config_and_db_path(config, db_path).await?;
                 let storage = Storage::open(&path).await?;
                 let stats = storage.cache_stats().await?;
                 println!("Database:       {}", path.display());
@@ -272,7 +302,7 @@ async fn run(cli: Cli) -> Result<()> {
                 config,
                 db_path,
             } => {
-                let (_cfg, path) = resolve_config_and_db_path(config.as_deref(), db_path)?;
+                let (_cfg, path) = resolve_config_and_db_path(config, db_path).await?;
                 let storage = Storage::open(&path).await?;
                 let deleted = storage.cache_clear(older_than_days).await?;
                 match older_than_days {

@@ -176,13 +176,19 @@ pub enum CacheCommand {
 }
 
 fn fmt_opt_latency(ms: Option<f64>) -> String {
-    ms.map(|v| format!("{v:.1}ms"))
-        .unwrap_or_else(|| "--".to_string())
+    match ms {
+        Some(v) if v.is_finite() => format!("{v:.1}ms"),
+        Some(_) => "-".to_string(),
+        None => "--".to_string(),
+    }
 }
 
 fn fmt_opt_speed(tps: Option<f64>) -> String {
-    tps.map(|v| format!("{v:.1}"))
-        .unwrap_or_else(|| "--".to_string())
+    match tps {
+        Some(v) if v.is_finite() => format!("{v:.1}"),
+        Some(_) => "-".to_string(),
+        None => "--".to_string(),
+    }
 }
 
 fn pretty_json_or_raw(raw: &str) -> String {
@@ -417,14 +423,30 @@ pub fn format_trace_detail(trace: &StoredTrace) -> String {
 
 fn fmt_delta_ms(orig: Option<f64>, replay: Option<f64>) -> String {
     match (orig, replay) {
-        (Some(o), Some(r)) => format!("{:+.1}ms", r - o),
+        (Some(o), Some(r)) if o.is_finite() && r.is_finite() => {
+            let diff = r - o;
+            if diff.is_finite() {
+                format!("{diff:+.1}ms")
+            } else {
+                "-".to_string()
+            }
+        }
+        (Some(_), Some(_)) => "-".to_string(),
         _ => "--".to_string(),
     }
 }
 
 fn fmt_delta_tps(orig: Option<f64>, replay: Option<f64>) -> String {
     match (orig, replay) {
-        (Some(o), Some(r)) => format!("{:+.1}", r - o),
+        (Some(o), Some(r)) if o.is_finite() && r.is_finite() => {
+            let diff = r - o;
+            if diff.is_finite() {
+                format!("{diff:+.1}")
+            } else {
+                "-".to_string()
+            }
+        }
+        (Some(_), Some(_)) => "-".to_string(),
         _ => "--".to_string(),
     }
 }
@@ -477,7 +499,8 @@ pub fn format_replay_report(original: &CompletedTrace, replayed: &CompletedTrace
         fmt_opt_speed(replayed.tok_per_sec),
         fmt_delta_tps(original.tok_per_sec, replayed.tok_per_sec)
     );
-    let token_delta = replayed.completion_tokens as i64 - original.completion_tokens as i64;
+    let token_delta =
+        i128::from(replayed.completion_tokens) - i128::from(original.completion_tokens);
     let _ = writeln!(
         out,
         "{:<18} {:>12} {:>12} {:>+12}",
@@ -1082,6 +1105,71 @@ mod tests {
             lines[5].contains(&expected_utf8),
             "expected truncated utf8 model {expected_utf8:?} in {:?}",
             lines[5]
+        );
+    }
+
+    #[test]
+    fn replay_report_handles_large_u64_tokens_and_non_finite_metrics() {
+        assert_eq!(fmt_opt_latency(None), "--");
+        assert_eq!(fmt_opt_latency(Some(f64::NAN)), "-");
+        assert_eq!(fmt_opt_latency(Some(f64::INFINITY)), "-");
+        assert_eq!(fmt_opt_latency(Some(f64::NEG_INFINITY)), "-");
+        assert_eq!(fmt_opt_speed(None), "--");
+        assert_eq!(fmt_opt_speed(Some(f64::NAN)), "-");
+        assert_eq!(fmt_opt_speed(Some(f64::INFINITY)), "-");
+        assert_eq!(fmt_opt_speed(Some(f64::NEG_INFINITY)), "-");
+
+        let make_trace =
+            |id: &str, completion_tokens: u64, ttft_ms: Option<f64>, tok_per_sec: Option<f64>| {
+                CompletedTrace::from(StoredTrace {
+                    id: id.to_string(),
+                    ts: "2026-12-28T01:00:00Z".to_string(),
+                    backend: "mock".to_string(),
+                    model: "m".to_string(),
+                    endpoint: "/v1/chat/completions".to_string(),
+                    stream: false,
+                    cache_hit: false,
+                    status_code: 200,
+                    ttft_ms,
+                    total_ms: f64::NAN,
+                    itl_p50_ms: None,
+                    itl_p95_ms: None,
+                    prompt_tokens: 1,
+                    completion_tokens,
+                    usage_estimated: false,
+                    tok_per_sec,
+                    has_tool_calls: false,
+                    request_json: "{}".to_string(),
+                    response_json: None,
+                    assembled_text: "ok".to_string(),
+                    tool_calls_json: None,
+                    error_msg: None,
+                })
+            };
+
+        let orig_one = make_trace("orig", 1, Some(f64::NAN), Some(f64::INFINITY));
+        let replay_over_i64 = make_trace(
+            "rep-i64",
+            i64::MAX as u64 + 1,
+            Some(f64::INFINITY),
+            Some(f64::NAN),
+        );
+        let report_over_i64 = format_replay_report(&orig_one, &replay_over_i64);
+        let expected_delta = format!("+{}", i64::MAX as u128);
+        assert!(
+            report_over_i64.contains(&expected_delta),
+            "expected {expected_delta} in:\n{report_over_i64}"
+        );
+        assert!(!report_over_i64.contains("NaN"));
+        assert!(!report_over_i64.contains("inf"));
+
+        let orig_u64_max = make_trace("orig-max", u64::MAX, Some(10.0), Some(50.0));
+        let replay_zero = make_trace("rep-zero", 0, Some(10.0), Some(50.0));
+        let report_neg_max = format_replay_report(&orig_u64_max, &replay_zero);
+        let expected_neg = format!("-{}", u64::MAX);
+        assert!(
+            report_neg_max.contains(&expected_neg),
+            "expected {expected_neg} in:\n{report_neg_max}"
         );
     }
 }
