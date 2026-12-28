@@ -14,9 +14,11 @@ use futures_util::stream;
 use llmtap::config::ServerConfig;
 use llmtap::{
     spawn_mock_server, spawn_proxy_server_with_state, BackendConfig, CacheConfig, CacheMode,
-    Config, MockServerConfig, RouteConfig, RouteTarget, Storage, StoredTrace, TraceQuery,
+    Config, HealthStatus, MockServerConfig, RouteConfig, RouteTarget, Storage, StoredTrace,
+    TraceQuery,
 };
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -611,4 +613,412 @@ async fn concurrency_streaming_client_drop_after_done_under_db_contention_never_
 
     proxy.shutdown().await.expect("proxy shutdown");
     mock.shutdown().await.expect("mock shutdown");
+}
+
+#[tokio::test]
+async fn mid_stream_drop_never_splices_while_pre_byte_500_502_503_504_and_reset_fail_over() {
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+    let fb_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fb");
+    let fb_addr = fb_listener.local_addr().expect("fb addr");
+    let fb_app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(hits): State<Arc<AtomicUsize>>, Json(req): Json<Value>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let is_stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                    if is_stream {
+                        let chunks = vec![
+                            Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                                b"data: {\"id\":\"fb-s\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"from-fallback-sse\"}}]}\n\n",
+                            )),
+                            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: [DONE]\n\n")),
+                        ];
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                            .body(Body::from_stream(stream::iter(chunks)))
+                            .expect("fb sse")
+                    } else {
+                        Json(json!({
+                            "id": "fb-ns",
+                            "object": "chat.completion",
+                            "model": "fb-model",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-fallback-json"}, "finish_reason": "stop"}]
+                        }))
+                        .into_response()
+                    }
+                },
+            ),
+        )
+        .with_state(Arc::clone(&fallback_hits));
+    let (fb_tx, fb_rx) = oneshot::channel::<()>();
+    let fb_handle = tokio::spawn(async move {
+        let _ = axum::serve(fb_listener, fb_app)
+            .with_graceful_shutdown(async move {
+                let _ = fb_rx.await;
+            })
+            .await;
+    });
+
+    // Part A: Mid-stream drop after 2 valid SSE chunks MUST NOT trigger failover/splicing,
+    // must persist partial trace, must NOT cache, and must mark primary unhealthy so subsequent
+    // requests route cleanly to healthy fallback.
+    let drop_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind drop primary");
+    let drop_addr = drop_listener.local_addr().expect("drop addr");
+    let drop_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = drop_listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]);
+            if head.starts_with("GET /health ") {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}",
+                    )
+                    .await;
+                continue;
+            }
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await;
+            let c1 = "data: {\"id\":\"mid-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk-one \"}}]}\n\n";
+            let _ = socket
+                .write_all(format!("{:x}\r\n{c1}\r\n", c1.len()).as_bytes())
+                .await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let c2 = "data: {\"id\":\"mid-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk-two\"}}]}\n\n";
+            let _ = socket
+                .write_all(format!("{:x}\r\n{c2}\r\n", c2.len()).as_bytes())
+                .await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // Abruptly drop TCP socket WITHOUT chunked terminator or [DONE].
+            drop(socket);
+        }
+    });
+
+    let dir_a = tempfile::tempdir().expect("dir a");
+    let cfg_a = make_config(
+        vec![
+            BackendConfig {
+                name: "primary".to_string(),
+                base_url: format!("http://{drop_addr}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+            BackendConfig {
+                name: "fallback".to_string(),
+                base_url: format!("http://{fb_addr}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+        ],
+        vec![RouteConfig {
+            alias: "fast".to_string(),
+            primary: Some(RouteTarget {
+                backend: "primary".to_string(),
+                model: "m-a".to_string(),
+            }),
+            fallback: vec![RouteTarget {
+                backend: "fallback".to_string(),
+                model: "fb-model".to_string(),
+            }],
+            max_prompt_chars: None,
+            short_target: None,
+            long_target: None,
+        }],
+        dir_a.path().join("mid_stream.db"),
+        CacheMode::Deterministic,
+        64,
+        3600,
+    );
+    let (proxy_a, state_a) = spawn_proxy_server_with_state(cfg_a)
+        .await
+        .expect("proxy a starts");
+    let mut trace_rx = state_a.subscribe_traces();
+
+    let client = reqwest::Client::new();
+    let mut resp = client
+        .post(format!("{}/v1/chat/completions", proxy_a.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "stream": true,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "abort after 2 chunks"}]
+        }))
+        .send()
+        .await
+        .expect("headers arrive");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("primary")
+    );
+    let trace_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id")
+        .to_string();
+
+    let mut received = Vec::new();
+    let mut saw_err = false;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => received.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(_) => {
+                saw_err = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_err,
+        "client must observe error when upstream drops mid-stream"
+    );
+    let received_str = String::from_utf8_lossy(&received);
+    assert!(received_str.contains("chunk-one "));
+    assert!(received_str.contains("chunk-two"));
+    assert!(
+        !received_str.contains("from-fallback"),
+        "must NEVER splice fallback onto partial stream"
+    );
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
+
+    let committed = tokio::time::timeout(Duration::from_secs(2), trace_rx.recv())
+        .await
+        .expect("trace broadcast")
+        .expect("trace ok");
+    assert_eq!(committed.id, trace_id);
+    assert_eq!(committed.assembled_text, "chunk-one chunk-two");
+    assert!(!committed.saw_done);
+    assert!(committed.error_msg.is_some());
+
+    // Partial/aborted stream must NOT be cached!
+    assert_eq!(
+        state_a
+            .storage()
+            .cache_stats()
+            .await
+            .expect("stats")
+            .entries,
+        0
+    );
+    // Primary must be marked unhealthy after mid-stream TCP drop so the NEXT request goes
+    // straight to healthy fallback.
+    assert_eq!(
+        state_a.router().backend_status("primary"),
+        HealthStatus::Unhealthy
+    );
+    let followup = client
+        .post(format!("{}/v1/chat/completions", proxy_a.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "stream": true,
+            "messages": [{"role": "user", "content": "next request after primary crash"}]
+        }))
+        .send()
+        .await
+        .expect("followup request");
+    assert_eq!(followup.status(), StatusCode::OK);
+    assert_eq!(
+        followup
+            .headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("fallback")
+    );
+    let followup_text = followup.text().await.expect("followup text");
+    assert!(followup_text.contains("from-fallback-sse"));
+
+    proxy_a.shutdown().await.expect("proxy a shutdown");
+    drop_task.abort();
+
+    // Part B: Pre-byte 500, 502 (HTML), 503, 504, and immediate TCP connection reset MUST ALL
+    // cleanly fail over to fallback for both non-streaming and streaming requests.
+    #[derive(Clone, Copy)]
+    enum FailureMode {
+        Status(u16, &'static str, &'static str),
+        TcpReset,
+    }
+
+    let modes = [
+        (
+            "http-500",
+            FailureMode::Status(500, "application/json", r#"{"error":"boom"}"#),
+        ),
+        (
+            "http-502-html",
+            FailureMode::Status(
+                502,
+                "text/html; charset=utf-8",
+                "<html><body><h1>502 Bad Gateway</h1></body></html>",
+            ),
+        ),
+        (
+            "http-503",
+            FailureMode::Status(503, "application/json", r#"{"error":"overloaded"}"#),
+        ),
+        (
+            "http-504",
+            FailureMode::Status(504, "text/plain", "Gateway Timeout"),
+        ),
+        ("tcp-reset", FailureMode::TcpReset),
+    ];
+
+    for (label, mode) in modes {
+        let bad_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind bad primary");
+        let bad_addr = bad_listener.local_addr().expect("bad addr");
+        let bad_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = bad_listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    if head.starts_with("GET /health ") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}",
+                            )
+                            .await;
+                        return;
+                    }
+                    match mode {
+                        FailureMode::Status(code, ct, body) => {
+                            let resp = format!(
+                                "HTTP/1.1 {code} Error\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                            let _ = socket.flush().await;
+                        }
+                        FailureMode::TcpReset => {
+                            // Close socket immediately without sending any HTTP status/bytes.
+                            drop(socket);
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir_b = tempfile::tempdir().expect("dir b");
+        let cfg_b = make_config(
+            vec![
+                BackendConfig {
+                    name: "primary".to_string(),
+                    base_url: format!("http://{bad_addr}"),
+                    health_path: "/health".to_string(),
+                    timeout_ms: 5000,
+                },
+                BackendConfig {
+                    name: "fallback".to_string(),
+                    base_url: format!("http://{fb_addr}"),
+                    health_path: "/health".to_string(),
+                    timeout_ms: 5000,
+                },
+            ],
+            vec![RouteConfig {
+                alias: "fast".to_string(),
+                primary: Some(RouteTarget {
+                    backend: "primary".to_string(),
+                    model: "m-bad".to_string(),
+                }),
+                fallback: vec![RouteTarget {
+                    backend: "fallback".to_string(),
+                    model: "fb-model".to_string(),
+                }],
+                max_prompt_chars: None,
+                short_target: None,
+                long_target: None,
+            }],
+            dir_b.path().join(format!("{label}.db")),
+            CacheMode::Off,
+            64,
+            3600,
+        );
+
+        let (proxy_b, state_b) = spawn_proxy_server_with_state(cfg_b)
+            .await
+            .expect("proxy b starts");
+
+        for is_stream in [false, true] {
+            let before_hits = fallback_hits.load(Ordering::SeqCst);
+            let resp = client
+                .post(format!("{}/v1/chat/completions", proxy_b.base_url()))
+                .json(&json!({
+                    "model": "fast",
+                    "stream": is_stream,
+                    "messages": [{"role": "user", "content": format!("failover-{label}-{is_stream}")}]
+                }))
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("failover {label} stream={is_stream} send failed: {e}"));
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected 200 failover for {label} stream={is_stream}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("x-llmtap-backend")
+                    .and_then(|v| v.to_str().ok()),
+                Some("fallback"),
+                "expected fallback backend for {label} stream={is_stream}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("x-llmtap-model")
+                    .and_then(|v| v.to_str().ok()),
+                Some("fb-model")
+            );
+            let tid = resp
+                .headers()
+                .get("x-llmtap-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .expect("tid")
+                .to_string();
+            let text = resp.text().await.expect("failover body");
+            if is_stream {
+                assert!(text.contains("from-fallback-sse"));
+                assert!(text.contains("data: [DONE]"));
+            } else {
+                assert!(text.contains("from-fallback-json"));
+            }
+            assert_eq!(fallback_hits.load(Ordering::SeqCst), before_hits + 1);
+            let stored = state_b
+                .storage()
+                .get_trace(&tid)
+                .await
+                .expect("db get")
+                .expect("trace stored");
+            assert_eq!(stored.backend, "fallback");
+            assert_eq!(stored.status_code, 200);
+        }
+
+        proxy_b.shutdown().await.expect("proxy b shutdown");
+        bad_task.abort();
+    }
+
+    let _ = fb_tx.send(());
+    let _ = fb_handle.await;
 }

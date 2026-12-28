@@ -578,12 +578,14 @@ impl ProxyState {
                         }
                     }
                     Ok(Some(Err(err))) => {
+                        self.router.mark_unhealthy(&backend.name);
                         stream_err = Some(format!("replay stream error: {err}"));
                         break;
                     }
                     Ok(None) => break,
                     Err(_) => {
                         if !collector.is_done() {
+                            self.router.mark_unhealthy(&backend.name);
                             stream_err = Some(format!(
                                 "replay stream idle timeout after {}ms",
                                 timeout.as_millis()
@@ -1066,6 +1068,9 @@ impl Stream for SseTeeStream {
                     if saw_done {
                         this.begin_finalize(None, None);
                     } else {
+                        if let Some(meta) = this.meta.as_ref() {
+                            meta.state.router.mark_unhealthy(&meta.backend);
+                        }
                         let msg = format!(
                             "upstream stream idle timeout after {}ms",
                             this.idle_timeout.as_millis()
@@ -1124,6 +1129,9 @@ impl Stream for SseTeeStream {
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(err))) => {
+                if let Some(meta) = this.meta.as_ref() {
+                    meta.state.router.mark_unhealthy(&meta.backend);
+                }
                 let msg = format!("upstream stream error: {err}");
                 this.begin_finalize(Some(msg.clone()), Some(Err(std::io::Error::other(msg))));
                 if let Some(fut) = this.finalizing.as_mut() {
@@ -2432,6 +2440,57 @@ mod tests {
             .expect("cache get")
             .expect("cache entry persisted in SQLite");
         assert!(cached.is_stream);
+    }
+
+    #[tokio::test]
+    async fn sse_tee_stream_pre_done_idle_timeout_marks_backend_unhealthy() {
+        let state = test_state();
+        state.router().mark_healthy("ollama", 5);
+        assert_eq!(
+            state.router().backend_status("ollama"),
+            HealthStatus::Healthy
+        );
+
+        let trace_id = state.next_trace_id();
+        let req_start = Instant::now();
+        let stalled_upstream = stream::iter(vec![Ok::<Bytes, reqwest::Error>(Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
+        ))])
+        .chain(stream::pending());
+
+        let meta = StreamTraceMeta {
+            state: Arc::clone(&state),
+            trace_id: trace_id.clone(),
+            backend: "ollama".to_string(),
+            model: "test-model".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            status_code: 200,
+            request_json: "{}".to_string(),
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+            cache_write: None,
+        };
+
+        let mut tee = SseTeeStream::new(
+            stalled_upstream,
+            SseCollector::new(req_start, 8),
+            meta,
+            Duration::from_millis(40),
+            MAX_RAW_SSE_CAPTURE_BYTES,
+        );
+
+        assert!(tee.next().await.expect("first chunk").is_ok());
+        assert!(
+            tee.next().await.expect("idle timeout err").is_err(),
+            "stalled pre-[DONE] stream must error downstream"
+        );
+        assert_eq!(
+            state.router().backend_status("ollama"),
+            HealthStatus::Unhealthy
+        );
+        let trace = state.find_trace(&trace_id).expect("partial trace recorded");
+        assert_eq!(trace.assembled_text, "half");
+        assert!(trace.error_msg.is_some());
     }
 
     #[test]
