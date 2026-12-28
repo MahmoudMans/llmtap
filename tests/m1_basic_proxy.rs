@@ -2,7 +2,10 @@ use assert_cmd::Command;
 use llmtap::config::{
     BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget, ServerConfig,
 };
-use llmtap::{spawn_mock_server, spawn_proxy_server, LlmtapError, MockServerConfig};
+use llmtap::{
+    spawn_mock_server, spawn_proxy_server, spawn_proxy_server_with_state, LlmtapError,
+    MockServerConfig, Storage,
+};
 use predicates::prelude::*;
 use serde_json::{json, Value};
 
@@ -51,9 +54,10 @@ async fn proxy_forwards_openai_endpoints_with_custom_headers() {
     .await
     .expect("mock server starts");
 
-    let proxy = spawn_proxy_server(build_test_config(mock.base_url(), CacheMode::Deterministic))
-        .await
-        .expect("proxy starts");
+    let (proxy, state) =
+        spawn_proxy_server_with_state(build_test_config(mock.base_url(), CacheMode::Deterministic))
+            .await
+            .expect("proxy starts");
 
     let client = reqwest::Client::new();
 
@@ -69,13 +73,13 @@ async fn proxy_forwards_openai_endpoints_with_custom_headers() {
         .expect("chat request");
     assert_eq!(chat_resp.status(), 200);
 
-    let trace_id = chat_resp
+    let chat_trace_id = chat_resp
         .headers()
         .get("x-llmtap-trace-id")
         .and_then(|v| v.to_str().ok())
         .expect("trace id header")
         .to_string();
-    assert!(!trace_id.is_empty());
+    assert!(!chat_trace_id.is_empty());
     assert_eq!(
         chat_resp
             .headers()
@@ -123,6 +127,12 @@ async fn proxy_forwards_openai_endpoints_with_custom_headers() {
         .await
         .expect("completions request");
     assert_eq!(cmpl_resp.status(), 200);
+    let cmpl_trace_id = cmpl_resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("completions trace id")
+        .to_string();
     assert_eq!(
         cmpl_resp
             .headers()
@@ -130,6 +140,28 @@ async fn proxy_forwards_openai_endpoints_with_custom_headers() {
             .and_then(|v| v.to_str().ok()),
         Some("mock")
     );
+    assert_eq!(
+        cmpl_resp
+            .headers()
+            .get("x-llmtap-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock-fast")
+    );
+    assert_eq!(
+        cmpl_resp
+            .headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let cmpl_ttft_ms: u64 = cmpl_resp
+        .headers()
+        .get("x-llmtap-ttft-ms")
+        .and_then(|v| v.to_str().ok())
+        .expect("completions ttft header")
+        .parse()
+        .expect("numeric completions ttft");
+    assert!(cmpl_ttft_ms >= 20);
     let cmpl_json: Value = cmpl_resp.json().await.expect("valid completions json");
     assert_eq!(cmpl_json["object"], "text_completion");
     assert!(cmpl_json["choices"][0]["text"]
@@ -147,6 +179,19 @@ async fn proxy_forwards_openai_endpoints_with_custom_headers() {
         .await
         .expect("embeddings request");
     assert_eq!(emb_resp.status(), 200);
+    let emb_trace_id = emb_resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("embeddings trace id")
+        .to_string();
+    assert_eq!(
+        emb_resp
+            .headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock")
+    );
     assert_eq!(
         emb_resp
             .headers()
@@ -154,10 +199,61 @@ async fn proxy_forwards_openai_endpoints_with_custom_headers() {
             .and_then(|v| v.to_str().ok()),
         Some("mock-fast")
     );
+    assert_eq!(
+        emb_resp
+            .headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let _emb_ttft_ms: u64 = emb_resp
+        .headers()
+        .get("x-llmtap-ttft-ms")
+        .and_then(|v| v.to_str().ok())
+        .expect("embeddings ttft header")
+        .parse()
+        .expect("numeric embeddings ttft");
     let emb_json: Value = emb_resp.json().await.expect("valid embeddings json");
     assert!(emb_json["data"][0]["embedding"]
         .as_array()
         .is_some_and(|arr| !arr.is_empty()));
+
+    // Verify all 3 traces persisted to SQLite with accurate fields.
+    let chat_stored = state
+        .storage()
+        .get_trace(&chat_trace_id)
+        .await
+        .expect("chat trace query")
+        .expect("chat trace stored");
+    assert_eq!(chat_stored.endpoint, "/v1/chat/completions");
+    assert_eq!(chat_stored.status_code, 200);
+    assert!(chat_stored.prompt_tokens > 0);
+    assert!(!chat_stored.assembled_text.is_empty());
+    assert!(chat_stored.response_json.is_some());
+
+    let cmpl_stored = state
+        .storage()
+        .get_trace(&cmpl_trace_id)
+        .await
+        .expect("cmpl trace query")
+        .expect("cmpl trace stored");
+    assert_eq!(cmpl_stored.endpoint, "/v1/completions");
+    assert_eq!(cmpl_stored.status_code, 200);
+    assert!(cmpl_stored.prompt_tokens > 0);
+    assert!(!cmpl_stored.assembled_text.is_empty());
+    assert!(cmpl_stored.response_json.is_some());
+
+    let emb_stored = state
+        .storage()
+        .get_trace(&emb_trace_id)
+        .await
+        .expect("emb trace query")
+        .expect("emb trace stored");
+    assert_eq!(emb_stored.endpoint, "/v1/embeddings");
+    assert_eq!(emb_stored.status_code, 200);
+    assert!(emb_stored.prompt_tokens > 0);
+    assert_eq!(emb_stored.completion_tokens, 0);
+    assert!(!emb_stored.usage_estimated);
 
     // 4. GET /v1/models aggregates aliases and backend models
     let models_json: Value = client
@@ -210,9 +306,10 @@ async fn proxy_sets_cache_bypass_header_when_cache_mode_off() {
     .await
     .expect("mock server starts");
 
-    let proxy = spawn_proxy_server(build_test_config(mock.base_url(), CacheMode::Off))
-        .await
-        .expect("proxy starts");
+    let (proxy, state) =
+        spawn_proxy_server_with_state(build_test_config(mock.base_url(), CacheMode::Off))
+            .await
+            .expect("proxy starts");
 
     let resp = reqwest::Client::new()
         .post(format!("{}/v1/chat/completions", proxy.base_url()))
@@ -224,12 +321,54 @@ async fn proxy_sets_cache_bypass_header_when_cache_mode_off() {
         .await
         .expect("chat request");
     assert_eq!(resp.status(), 200);
+    let trace_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id header")
+        .to_string();
+    assert_eq!(
+        resp.headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-llmtap-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock-fast")
+    );
     assert_eq!(
         resp.headers()
             .get("x-llmtap-cache")
             .and_then(|v| v.to_str().ok()),
         Some("BYPASS")
     );
+    assert!(resp
+        .headers()
+        .get("x-llmtap-ttft-ms")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.parse::<u64>().is_ok()));
+
+    let body: Value = resp.json().await.expect("valid json body");
+    assert_eq!(body["model"], "mock-fast");
+    assert!(body["choices"][0]["message"]["content"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    assert_eq!(
+        state.storage().cache_stats().await.expect("stats").entries,
+        0
+    );
+    let stored = state
+        .storage()
+        .get_trace(&trace_id)
+        .await
+        .expect("get trace")
+        .expect("bypass trace stored");
+    assert!(!stored.cache_hit);
+    assert!(!stored.assembled_text.is_empty());
 
     proxy.shutdown().await.expect("proxy shutdown");
     mock.shutdown().await.expect("mock shutdown");
@@ -364,7 +503,38 @@ timeout_ms = 5000
         .await
         .expect("chat succeeds");
     assert_eq!(chat_resp.status(), 200);
-    let _ = chat_resp.text().await;
+    let chat_trace_id = chat_resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id header")
+        .to_string();
+    assert_eq!(
+        chat_resp
+            .headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock")
+    );
+    assert_eq!(
+        chat_resp
+            .headers()
+            .get("x-llmtap-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("mock-jsonl")
+    );
+    assert_eq!(
+        chat_resp
+            .headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let chat_body: Value = chat_resp.json().await.expect("valid json body");
+    assert_eq!(chat_body["model"], "mock-jsonl");
+    assert!(chat_body["choices"][0]["message"]["content"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 
     let mut saw_listening = false;
     let mut saw_trace = false;
@@ -397,6 +567,25 @@ timeout_ms = 5000
     let _ = child.kill();
     let _ = child.wait();
     let _ = reader_thread.join();
+
+    let storage = Storage::open(&db_path).await.expect("open headless db");
+    assert_eq!(
+        storage
+            .journal_mode()
+            .await
+            .expect("journal_mode")
+            .to_lowercase(),
+        "wal"
+    );
+    let stored = storage
+        .get_trace(&chat_trace_id)
+        .await
+        .expect("get trace")
+        .expect("headless trace persisted");
+    assert_eq!(stored.model, "mock-jsonl");
+    assert_eq!(stored.backend, "mock");
+    assert_eq!(stored.status_code, 200);
+
     mock.shutdown().await.expect("mock shutdown");
 }
 

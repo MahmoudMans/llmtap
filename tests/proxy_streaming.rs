@@ -12,7 +12,7 @@ use futures_util::{stream, StreamExt};
 use llmtap::config::{
     BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget, ServerConfig,
 };
-use llmtap::{spawn_mock_server, spawn_proxy_server_with_state, MockServerConfig};
+use llmtap::{spawn_mock_server, spawn_proxy_server_with_state, MockServerConfig, Storage};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -253,6 +253,29 @@ async fn streaming_tool_calls_zero_buffering_ttft_and_reassembly() {
         .flat_map(|c| c.iter().copied())
         .collect();
     assert_eq!(tee_bytes, received_bytes);
+
+    // Verify trace persisted to SQLite with full TTFT/ITL/tool_calls telemetry.
+    let stored = state
+        .storage()
+        .get_trace(&trace_id)
+        .await
+        .expect("sqlite lookup")
+        .expect("streaming trace persisted");
+    assert!(stored.ttft_ms.is_some_and(|v| v >= 70.0));
+    assert!(stored.has_tool_calls);
+    assert!(stored.itl_p50_ms.is_some());
+    assert!(stored.itl_p95_ms.is_some());
+    let stored_tcs: Value =
+        serde_json::from_str(stored.tool_calls_json.as_deref().expect("stored tool json"))
+            .expect("valid stored tool_calls_json");
+    assert_eq!(
+        stored_tcs[0]["function"]["parsed_arguments"]["city"],
+        "Tunis"
+    );
+    assert_eq!(
+        stored_tcs[0]["function"]["parsed_arguments"]["unit"],
+        "celsius"
+    );
 
     proxy.shutdown().await.expect("proxy shutdown");
     mock.shutdown().await.expect("mock shutdown");
@@ -1635,6 +1658,12 @@ primary = {{ backend = "mock", model = "mock-cli" }}
         .expect("CLI streaming request succeeds");
 
     assert_eq!(resp.status(), StatusCode::OK);
+    let cli_trace_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-llmtap-trace-id header")
+        .to_string();
     assert_eq!(
         resp.headers()
             .get("x-llmtap-backend")
@@ -1674,4 +1703,21 @@ primary = {{ backend = "mock", model = "mock-cli" }}
     assert!(body_text.contains("get_weather"));
     assert!(body_text.contains("Tunis"));
     assert!(body_text.contains("data: [DONE]"));
+
+    let storage = Storage::open(&db_path).await.expect("open cli db");
+    let stored = storage
+        .get_trace(&cli_trace_id)
+        .await
+        .expect("sqlite lookup")
+        .expect("cli streaming trace persisted");
+    assert!(stored.ttft_ms.is_some_and(|v| v >= 70.0));
+    assert!(stored.has_tool_calls);
+    let parsed_tcs: Value =
+        serde_json::from_str(stored.tool_calls_json.as_deref().expect("stored tool json"))
+            .expect("valid stored tool_calls_json");
+    assert_eq!(parsed_tcs[0]["function"]["name"], "get_weather");
+    assert_eq!(
+        parsed_tcs[0]["function"]["parsed_arguments"]["city"],
+        "Tunis"
+    );
 }

@@ -94,6 +94,13 @@ async fn cli_traces_list_show_and_export_end_to_end() {
         "messages": [{"role": "user", "content": "Hello CLI traces"}]
     });
     let r1 = client.post(&url).json(&det_req).send().await.expect("r1");
+    assert_eq!(r1.status(), 200);
+    assert_eq!(
+        r1.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
     let miss_id = r1
         .headers()
         .get("x-llmtap-trace-id")
@@ -104,6 +111,13 @@ async fn cli_traces_list_show_and_export_end_to_end() {
 
     // 2. Deterministic HIT
     let r2 = client.post(&url).json(&det_req).send().await.expect("r2");
+    assert_eq!(r2.status(), 200);
+    assert_eq!(
+        r2.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
     let hit_id = r2
         .headers()
         .get("x-llmtap-trace-id")
@@ -134,6 +148,13 @@ async fn cli_traces_list_show_and_export_end_to_end() {
         .send()
         .await
         .expect("r3");
+    assert_eq!(r3.status(), 200);
+    assert_eq!(
+        r3.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
     let tool_id = r3
         .headers()
         .get("x-llmtap-trace-id")
@@ -176,6 +197,7 @@ async fn cli_traces_list_show_and_export_end_to_end() {
     assert!(limit_out.status.success());
     let limit_json: Vec<Value> = serde_json::from_slice(&limit_out.stdout).expect("valid json");
     assert_eq!(limit_json.len(), 1);
+    assert_eq!(limit_json[0]["id"], tool_id);
 
     // `traces list --tools-only --model mock-cli --json`
     let tools_out = Command::new(bin)

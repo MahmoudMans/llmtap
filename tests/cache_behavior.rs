@@ -98,6 +98,12 @@ async fn deterministic_json_canonicalization_miss_then_fast_hit_and_trace_persis
         .await
         .expect("req 1");
     let status1 = resp1.status();
+    let trace_id1 = resp1
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id 1")
+        .to_string();
     let cache1 = resp1
         .headers()
         .get("x-llmtap-cache")
@@ -123,6 +129,19 @@ async fn deterministic_json_canonicalization_miss_then_fast_hit_and_trace_persis
         .await
         .expect("req 2");
     let status2 = resp2.status();
+    let trace_id2 = resp2
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id 2")
+        .to_string();
+    let ttft2: u64 = resp2
+        .headers()
+        .get("x-llmtap-ttft-ms")
+        .and_then(|v| v.to_str().ok())
+        .expect("hit ttft header")
+        .parse()
+        .expect("numeric hit ttft");
     let cache2 = resp2
         .headers()
         .get("x-llmtap-cache")
@@ -131,7 +150,12 @@ async fn deterministic_json_canonicalization_miss_then_fast_hit_and_trace_persis
     let body2 = resp2.bytes().await.expect("body 2");
     let elapsed2 = t2_start.elapsed();
     assert_eq!(status2, 200);
+    assert_ne!(trace_id1, trace_id2);
     assert_eq!(cache2.as_deref(), Some("HIT"));
+    assert!(
+        ttft2 < 10,
+        "expected non-stream HIT ttft < 10ms, got {ttft2}"
+    );
     assert!(
         elapsed2 < Duration::from_millis(10),
         "expected HIT in < 10ms, got {elapsed2:?}"
@@ -151,6 +175,14 @@ async fn deterministic_json_canonicalization_miss_then_fast_hit_and_trace_persis
     assert_eq!(traces.len(), 2);
     assert_eq!(traces.iter().filter(|t| t.cache_hit).count(), 1);
     assert_eq!(traces.iter().filter(|t| !t.cache_hit).count(), 1);
+    let hit_trace = traces
+        .iter()
+        .find(|t| t.id == trace_id2)
+        .expect("hit trace");
+    assert!(hit_trace.cache_hit);
+    assert!(!hit_trace.assembled_text.is_empty());
+    assert!(hit_trace.prompt_tokens > 0);
+    assert!(hit_trace.completion_tokens > 0);
 
     let health: Value = client
         .get(format!("{}/healthz", proxy.base_url()))
@@ -210,6 +242,12 @@ async fn deterministic_streaming_sse_hit_replays_identical_bytes_under_10ms() {
         .await
         .expect("stream 1");
     assert_eq!(r1.status(), 200);
+    let trace_id1 = r1
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("stream trace id 1")
+        .to_string();
     assert_eq!(
         r1.headers()
             .get("x-llmtap-cache")
@@ -230,6 +268,17 @@ async fn deterministic_streaming_sse_hit_replays_identical_bytes_under_10ms() {
         .await
         .expect("stream 2");
     assert_eq!(r2.status(), 200);
+    let trace_id2 = r2
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("stream trace id 2")
+        .to_string();
+    assert_ne!(trace_id1, trace_id2);
+    assert!(
+        r2.headers().get("x-llmtap-ttft-ms").is_none(),
+        "streaming cache HIT must not emit x-llmtap-ttft-ms header"
+    );
     assert_eq!(
         r2.headers()
             .get("x-llmtap-cache")
@@ -249,6 +298,25 @@ async fn deterministic_streaming_sse_hit_replays_identical_bytes_under_10ms() {
     );
     assert_eq!(body1, body2);
 
+    let stream_hit_trace = state
+        .storage()
+        .get_trace(&trace_id2)
+        .await
+        .expect("get stream hit")
+        .expect("stream hit persisted");
+    assert!(stream_hit_trace.cache_hit);
+    assert!(stream_hit_trace.has_tool_calls);
+    assert!(stream_hit_trace.prompt_tokens > 0);
+    assert!(stream_hit_trace.completion_tokens > 0);
+    let stored_tcs: Value = serde_json::from_str(
+        stream_hit_trace
+            .tool_calls_json
+            .as_deref()
+            .expect("tool_calls_json"),
+    )
+    .expect("valid tool calls json");
+    assert_eq!(stored_tcs[0]["function"]["name"], "get_weather");
+
     // Same request with stream: false must NOT collide with streaming cache entry.
     let non_stream = client
         .post(&url)
@@ -262,6 +330,7 @@ async fn deterministic_streaming_sse_hit_replays_identical_bytes_under_10ms() {
         .send()
         .await
         .expect("non-stream");
+    assert_eq!(non_stream.status(), 200);
     assert_eq!(
         non_stream
             .headers()
@@ -269,6 +338,7 @@ async fn deterministic_streaming_sse_hit_replays_identical_bytes_under_10ms() {
             .and_then(|v| v.to_str().ok()),
         Some("MISS")
     );
+    let _ = non_stream.bytes().await.expect("non-stream body");
 
     // Explicit `seed` without temperature also caches in deterministic mode.
     let seeded_body = json!({
@@ -282,13 +352,14 @@ async fn deterministic_streaming_sse_hit_replays_identical_bytes_under_10ms() {
         .send()
         .await
         .expect("s1");
+    assert_eq!(s1.status(), 200);
     assert_eq!(
         s1.headers()
             .get("x-llmtap-cache")
             .and_then(|v| v.to_str().ok()),
         Some("MISS")
     );
-    let _ = s1.bytes().await.expect("s1 body");
+    let s1_body = s1.bytes().await.expect("s1 body");
 
     let s2 = client
         .post(&url)
@@ -296,13 +367,15 @@ async fn deterministic_streaming_sse_hit_replays_identical_bytes_under_10ms() {
         .send()
         .await
         .expect("s2");
+    assert_eq!(s2.status(), 200);
     assert_eq!(
         s2.headers()
             .get("x-llmtap-cache")
             .and_then(|v| v.to_str().ok()),
         Some("HIT")
     );
-    let _ = s2.bytes().await.expect("s2 body");
+    let s2_body = s2.bytes().await.expect("s2 body");
+    assert_eq!(s1_body, s2_body);
 
     let stats = state.storage().cache_stats().await.expect("stats");
     assert_eq!(stats.stream_entries, 1);
@@ -372,13 +445,20 @@ async fn deterministic_mode_bypasses_high_temperature_unless_forced() {
         .send()
         .await
         .expect("f1");
+    assert_eq!(f1.status(), 200);
+    let f1_trace_id = f1
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("f1 trace id")
+        .to_string();
     assert_eq!(
         f1.headers()
             .get("x-llmtap-cache")
             .and_then(|v| v.to_str().ok()),
         Some("MISS")
     );
-    let _ = f1.bytes().await.expect("f1 body");
+    let f1_body = f1.bytes().await.expect("f1 body");
 
     let t_hit = Instant::now();
     let f2 = client
@@ -388,16 +468,37 @@ async fn deterministic_mode_bypasses_high_temperature_unless_forced() {
         .send()
         .await
         .expect("f2");
+    assert_eq!(f2.status(), 200);
+    let f2_trace_id = f2
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("f2 trace id")
+        .to_string();
+    assert_ne!(f1_trace_id, f2_trace_id);
+    let f2_ttft: u64 = f2
+        .headers()
+        .get("x-llmtap-ttft-ms")
+        .and_then(|v| v.to_str().ok())
+        .expect("f2 ttft header")
+        .parse()
+        .expect("numeric f2 ttft");
+    assert!(
+        f2_ttft < 10,
+        "expected forced HIT ttft < 10ms, got {f2_ttft}"
+    );
     assert_eq!(
         f2.headers()
             .get("x-llmtap-cache")
             .and_then(|v| v.to_str().ok()),
         Some("HIT")
     );
-    let _ = f2.bytes().await.expect("f2 body");
+    let f2_body = f2.bytes().await.expect("f2 body");
     assert!(t_hit.elapsed() < Duration::from_millis(10));
+    assert_eq!(f1_body, f2_body);
 
-    // X-LLMTap-Cache-Bypass: 1 overrides even forced / cached entries.
+    // X-LLMTap-Cache-Bypass: 1 overrides even forced / cached entries and hits upstream.
+    let t_bypass = Instant::now();
     let b = client
         .post(&url)
         .header("x-llmtap-cache-force", "1")
@@ -406,6 +507,7 @@ async fn deterministic_mode_bypasses_high_temperature_unless_forced() {
         .send()
         .await
         .expect("bypass");
+    assert_eq!(b.status(), 200);
     assert_eq!(
         b.headers()
             .get("x-llmtap-cache")
@@ -413,6 +515,11 @@ async fn deterministic_mode_bypasses_high_temperature_unless_forced() {
         Some("BYPASS")
     );
     let _ = b.bytes().await.expect("bypass body");
+    assert!(
+        t_bypass.elapsed() >= Duration::from_millis(30),
+        "expected bypass to hit upstream (>=30ms), got {:?}",
+        t_bypass.elapsed()
+    );
 
     proxy.shutdown().await.expect("proxy shutdown");
     mock.shutdown().await.expect("mock shutdown");
@@ -455,22 +562,38 @@ async fn all_mode_off_mode_and_live_atomic_mode_switching() {
 
     // Mode=all caches temperature=0.9
     let r1 = client.post(&url).json(&body).send().await.expect("r1");
+    assert_eq!(r1.status(), 200);
+    let r1_id = r1
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("r1 trace id")
+        .to_string();
     assert_eq!(
         r1.headers()
             .get("x-llmtap-cache")
             .and_then(|v| v.to_str().ok()),
         Some("MISS")
     );
-    let _ = r1.bytes().await.expect("r1 body");
+    let r1_body = r1.bytes().await.expect("r1 body");
 
     let r2 = client.post(&url).json(&body).send().await.expect("r2");
+    assert_eq!(r2.status(), 200);
+    let r2_id = r2
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("r2 trace id")
+        .to_string();
+    assert_ne!(r1_id, r2_id);
     assert_eq!(
         r2.headers()
             .get("x-llmtap-cache")
             .and_then(|v| v.to_str().ok()),
         Some("HIT")
     );
-    let _ = r2.bytes().await.expect("r2 body");
+    let r2_body = r2.bytes().await.expect("r2 body");
+    assert_eq!(r1_body, r2_body);
 
     // Mode=all honors X-LLMTap-Cache-Bypass: 1
     let bypassed = client
@@ -480,6 +603,7 @@ async fn all_mode_off_mode_and_live_atomic_mode_switching() {
         .send()
         .await
         .expect("bypassed");
+    assert_eq!(bypassed.status(), 200);
     assert_eq!(
         bypassed
             .headers()
@@ -492,6 +616,7 @@ async fn all_mode_off_mode_and_live_atomic_mode_switching() {
     // Live switch to Off via atomic toggle: returns BYPASS and still stores trace.
     assert_eq!(state.cycle_cache_mode(), CacheMode::Off);
     let off_resp = client.post(&url).json(&body).send().await.expect("off");
+    assert_eq!(off_resp.status(), 200);
     assert_eq!(
         off_resp
             .headers()
@@ -556,25 +681,29 @@ async fn cache_ttl_expiry_and_lru_eviction_end_to_end() {
     });
 
     let r1 = client.post(&ttl_url).json(&req_a).send().await.expect("r1");
+    assert_eq!(r1.status(), 200);
     assert_eq!(
         r1.headers()
             .get("x-llmtap-cache")
             .and_then(|v| v.to_str().ok()),
         Some("MISS")
     );
-    let _ = r1.bytes().await.expect("b1");
+    let b1 = r1.bytes().await.expect("b1");
 
     let r2 = client.post(&ttl_url).json(&req_a).send().await.expect("r2");
+    assert_eq!(r2.status(), 200);
     assert_eq!(
         r2.headers()
             .get("x-llmtap-cache")
             .and_then(|v| v.to_str().ok()),
         Some("HIT")
     );
-    let _ = r2.bytes().await.expect("b2");
+    let b2 = r2.bytes().await.expect("b2");
+    assert_eq!(b1, b2);
 
     tokio::time::sleep(Duration::from_millis(1150)).await;
     let r3 = client.post(&ttl_url).json(&req_a).send().await.expect("r3");
+    assert_eq!(r3.status(), 200);
     assert_eq!(
         r3.headers()
             .get("x-llmtap-cache")
@@ -621,6 +750,7 @@ async fn cache_ttl_expiry_and_lru_eviction_end_to_end() {
             .send()
             .await
             .expect("lru req");
+        assert_eq!(resp.status(), 200);
         assert_eq!(
             resp.headers()
                 .get("x-llmtap-cache")

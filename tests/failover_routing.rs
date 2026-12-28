@@ -156,6 +156,12 @@ async fn alias_fast_fails_over_on_503_to_healthy_fallback() {
         .await
         .expect("sse request");
     assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_trace_id = sse_resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("sse trace id")
+        .to_string();
     assert_eq!(
         sse_resp
             .headers()
@@ -163,8 +169,25 @@ async fn alias_fast_fails_over_on_503_to_healthy_fallback() {
             .and_then(|v| v.to_str().ok()),
         Some("fallback")
     );
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("x-llmtap-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("fallback-model")
+    );
     let sse_text = sse_resp.text().await.expect("sse text");
     assert!(sse_text.contains("data: [DONE]"));
+    let sse_stored = state
+        .storage()
+        .get_trace(&sse_trace_id)
+        .await
+        .expect("db lookup")
+        .expect("sse failover trace persisted");
+    assert_eq!(sse_stored.backend, "fallback");
+    assert_eq!(sse_stored.model, "fallback-model");
+    assert!(sse_stored.stream);
+    assert_eq!(sse_stored.status_code, 200);
 
     proxy.shutdown().await.expect("proxy shutdown");
     primary.shutdown().await.expect("primary shutdown");
@@ -243,7 +266,7 @@ async fn killing_primary_backend_fails_over_seamlessly_and_updates_healthz_and_m
         ],
     );
 
-    let (proxy, _state) = spawn_proxy_server_with_state(cfg)
+    let (proxy, state) = spawn_proxy_server_with_state(cfg)
         .await
         .expect("proxy starts");
     let client = reqwest::Client::new();
@@ -259,6 +282,12 @@ async fn killing_primary_backend_fails_over_seamlessly_and_updates_healthz_and_m
         .await
         .expect("first");
     assert_eq!(first.status(), StatusCode::OK);
+    let first_trace_id = first
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("first trace id")
+        .to_string();
     assert_eq!(
         first
             .headers()
@@ -266,6 +295,19 @@ async fn killing_primary_backend_fails_over_seamlessly_and_updates_healthz_and_m
             .and_then(|v| v.to_str().ok()),
         Some("primary")
     );
+    let first_body: Value = first.json().await.expect("first json");
+    assert_eq!(first_body["model"], "primary-live");
+    assert!(first_body["choices"][0]["message"]["content"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    let first_stored = state
+        .storage()
+        .get_trace(&first_trace_id)
+        .await
+        .expect("db lookup")
+        .expect("first trace persisted");
+    assert_eq!(first_stored.backend, "primary");
+    assert_eq!(first_stored.model, "primary-live");
 
     // Kill primary backend.
     primary.shutdown().await.expect("kill primary");
@@ -281,6 +323,12 @@ async fn killing_primary_backend_fails_over_seamlessly_and_updates_healthz_and_m
         .await
         .expect("second");
     assert_eq!(second.status(), StatusCode::OK);
+    let second_trace_id = second
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("second trace id")
+        .to_string();
     assert_eq!(
         second
             .headers()
@@ -288,6 +336,19 @@ async fn killing_primary_backend_fails_over_seamlessly_and_updates_healthz_and_m
             .and_then(|v| v.to_str().ok()),
         Some("fallback")
     );
+    let second_body: Value = second.json().await.expect("second json");
+    assert_eq!(second_body["model"], "fallback-live");
+    assert!(second_body["choices"][0]["message"]["content"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    let second_stored = state
+        .storage()
+        .get_trace(&second_trace_id)
+        .await
+        .expect("db lookup")
+        .expect("second trace persisted");
+    assert_eq!(second_stored.backend, "fallback");
+    assert_eq!(second_stored.model, "fallback-live");
 
     // /healthz reports primary unhealthy and fallback healthy with latency_ms.
     let health: Value = client
@@ -375,7 +436,7 @@ async fn unreachable_closed_port_primary_fails_over_to_fallback() {
         }],
     );
 
-    let (proxy, _state) = spawn_proxy_server_with_state(cfg)
+    let (proxy, state) = spawn_proxy_server_with_state(cfg)
         .await
         .expect("proxy starts");
 
@@ -389,6 +450,12 @@ async fn unreachable_closed_port_primary_fails_over_to_fallback() {
         .await
         .expect("request");
     assert_eq!(resp.status(), StatusCode::OK);
+    let trace_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id")
+        .to_string();
     assert_eq!(
         resp.headers()
             .get("x-llmtap-backend")
@@ -401,6 +468,20 @@ async fn unreachable_closed_port_primary_fails_over_to_fallback() {
             .and_then(|v| v.to_str().ok()),
         Some("fallback-up")
     );
+    let body: Value = resp.json().await.expect("valid json");
+    assert_eq!(body["model"], "fallback-up");
+    assert!(body["choices"][0]["message"]["content"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    let stored = state
+        .storage()
+        .get_trace(&trace_id)
+        .await
+        .expect("db lookup")
+        .expect("closed-port failover trace persisted");
+    assert_eq!(stored.backend, "fallback");
+    assert_eq!(stored.model, "fallback-up");
+    assert_eq!(stored.status_code, 200);
 
     proxy.shutdown().await.expect("proxy shutdown");
     fallback.shutdown().await.expect("fallback shutdown");
@@ -462,7 +543,7 @@ async fn length_based_auto_route_and_unknown_model_passthrough() {
         }],
     );
 
-    let (proxy, _state) = spawn_proxy_server_with_state(cfg)
+    let (proxy, state) = spawn_proxy_server_with_state(cfg)
         .await
         .expect("proxy starts");
     let client = reqwest::Client::new();
@@ -479,6 +560,13 @@ async fn length_based_auto_route_and_unknown_model_passthrough() {
         .send()
         .await
         .expect("short chat");
+    assert_eq!(r_short.status(), StatusCode::OK);
+    let r_short_id = r_short
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("r_short trace id")
+        .to_string();
     assert_eq!(
         r_short
             .headers()
@@ -493,6 +581,11 @@ async fn length_based_auto_route_and_unknown_model_passthrough() {
             .and_then(|v| v.to_str().ok()),
         Some("qwen-small")
     );
+    let r_short_body: Value = r_short.json().await.expect("r_short json");
+    assert_eq!(r_short_body["model"], "qwen-small");
+    assert!(r_short_body["choices"][0]["message"]["content"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 
     // Long chat prompt (> 60 chars) -> large
     let long_prompt = "x".repeat(80);
@@ -505,6 +598,13 @@ async fn length_based_auto_route_and_unknown_model_passthrough() {
         .send()
         .await
         .expect("long chat");
+    assert_eq!(r_long.status(), StatusCode::OK);
+    let r_long_id = r_long
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("r_long trace id")
+        .to_string();
     assert_eq!(
         r_long
             .headers()
@@ -519,6 +619,11 @@ async fn length_based_auto_route_and_unknown_model_passthrough() {
             .and_then(|v| v.to_str().ok()),
         Some("qwen-large")
     );
+    let r_long_body: Value = r_long.json().await.expect("r_long json");
+    assert_eq!(r_long_body["model"], "qwen-large");
+    assert!(r_long_body["choices"][0]["message"]["content"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 
     // Legacy /v1/completions short vs long prompt routing
     let c_short = client
@@ -527,6 +632,13 @@ async fn length_based_auto_route_and_unknown_model_passthrough() {
         .send()
         .await
         .expect("short cmpl");
+    assert_eq!(c_short.status(), StatusCode::OK);
+    let c_short_id = c_short
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("c_short trace id")
+        .to_string();
     assert_eq!(
         c_short
             .headers()
@@ -534,6 +646,11 @@ async fn length_based_auto_route_and_unknown_model_passthrough() {
             .and_then(|v| v.to_str().ok()),
         Some("qwen-small")
     );
+    let c_short_body: Value = c_short.json().await.expect("c_short json");
+    assert_eq!(c_short_body["model"], "qwen-small");
+    assert!(c_short_body["choices"][0]["text"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 
     let c_long = client
         .post(&cmpl_url)
@@ -541,6 +658,13 @@ async fn length_based_auto_route_and_unknown_model_passthrough() {
         .send()
         .await
         .expect("long cmpl");
+    assert_eq!(c_long.status(), StatusCode::OK);
+    let c_long_id = c_long
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("c_long trace id")
+        .to_string();
     assert_eq!(
         c_long
             .headers()
@@ -548,6 +672,11 @@ async fn length_based_auto_route_and_unknown_model_passthrough() {
             .and_then(|v| v.to_str().ok()),
         Some("qwen-large")
     );
+    let c_long_body: Value = c_long.json().await.expect("c_long json");
+    assert_eq!(c_long_body["model"], "qwen-large");
+    assert!(c_long_body["choices"][0]["text"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 
     // Unknown model name passes through to first configured backend ("small").
     let unknown = client
@@ -560,6 +689,12 @@ async fn length_based_auto_route_and_unknown_model_passthrough() {
         .await
         .expect("unknown");
     assert_eq!(unknown.status(), StatusCode::OK);
+    let unknown_id = unknown
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("unknown trace id")
+        .to_string();
     assert_eq!(
         unknown
             .headers()
@@ -574,6 +709,29 @@ async fn length_based_auto_route_and_unknown_model_passthrough() {
             .and_then(|v| v.to_str().ok()),
         Some("custom-ollama:7b")
     );
+    let unknown_body: Value = unknown.json().await.expect("unknown json");
+    assert_eq!(unknown_body["model"], "custom-ollama:7b");
+    assert!(unknown_body["choices"][0]["message"]["content"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    for (tid, expected_backend, expected_model) in [
+        (&r_short_id, "small", "qwen-small"),
+        (&r_long_id, "large", "qwen-large"),
+        (&c_short_id, "small", "qwen-small"),
+        (&c_long_id, "large", "qwen-large"),
+        (&unknown_id, "small", "custom-ollama:7b"),
+    ] {
+        let row = state
+            .storage()
+            .get_trace(tid)
+            .await
+            .expect("db lookup")
+            .expect("trace row persisted");
+        assert_eq!(row.backend, expected_backend);
+        assert_eq!(row.model, expected_model);
+        assert_eq!(row.status_code, 200);
+    }
 
     proxy.shutdown().await.expect("proxy shutdown");
     small.shutdown().await.expect("small shutdown");
