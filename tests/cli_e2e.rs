@@ -1,0 +1,526 @@
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
+
+use assert_cmd::Command;
+use llmtap::config::{
+    BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget, ServerConfig,
+};
+use llmtap::{
+    spawn_mock_server, spawn_proxy_server_with_state, MockServerConfig, Storage, TraceQuery,
+};
+use predicates::prelude::*;
+use serde_json::{json, Value};
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn build_config(
+    backends: Vec<BackendConfig>,
+    routes: Vec<RouteConfig>,
+    db_path: PathBuf,
+) -> Config {
+    Config {
+        server: ServerConfig {
+            bind: "127.0.0.1:0".to_string(),
+            allow_lan: false,
+        },
+        cache: CacheConfig {
+            mode: CacheMode::Deterministic,
+            db_path,
+            ..CacheConfig::default()
+        },
+        backends,
+        routes,
+    }
+}
+
+#[tokio::test]
+async fn cli_traces_list_show_and_export_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("cli_traces.db");
+    let db_arg = db_path.to_str().expect("utf8 db path").to_string();
+
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-cli".to_string(),
+        ttft_ms: 15,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: true,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    let cfg = build_config(
+        vec![BackendConfig {
+            name: "mock".to_string(),
+            base_url: mock.base_url(),
+            health_path: "/health".to_string(),
+            timeout_ms: 10_000,
+        }],
+        vec![RouteConfig {
+            alias: "fast".to_string(),
+            primary: Some(RouteTarget {
+                backend: "mock".to_string(),
+                model: "mock-cli".to_string(),
+            }),
+            fallback: Vec::new(),
+            max_prompt_chars: None,
+            short_target: None,
+            long_target: None,
+        }],
+        db_path.clone(),
+    );
+
+    let (proxy, _state) = spawn_proxy_server_with_state(cfg)
+        .await
+        .expect("proxy starts");
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", proxy.base_url());
+
+    // 1. Deterministic MISS
+    let det_req = json!({
+        "model": "fast",
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "Hello CLI traces"}]
+    });
+    let r1 = client.post(&url).json(&det_req).send().await.expect("r1");
+    let miss_id = r1
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id 1")
+        .to_string();
+    let _ = r1.bytes().await.expect("b1");
+
+    // 2. Deterministic HIT
+    let r2 = client.post(&url).json(&det_req).send().await.expect("r2");
+    let hit_id = r2
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id 2")
+        .to_string();
+    let _ = r2.bytes().await.expect("b2");
+
+    // 3. Streaming tool-call trace
+    let r3 = client
+        .post(&url)
+        .json(&json!({
+            "model": "fast",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Call get_weather for Tunis."}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "city": { "type": "string" } },
+                        "required": ["city"]
+                    }
+                }
+            }]
+        }))
+        .send()
+        .await
+        .expect("r3");
+    let tool_id = r3
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id 3")
+        .to_string();
+    let _ = r3.bytes().await.expect("b3");
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+
+    let bin = env!("CARGO_BIN_EXE_llmtap");
+
+    // `traces list` tabular output
+    Command::new(bin)
+        .args(["traces", "list", "--db-path", &db_arg])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ID"))
+        .stdout(predicate::str::contains(&miss_id))
+        .stdout(predicate::str::contains(&hit_id))
+        .stdout(predicate::str::contains(&tool_id))
+        .stdout(predicate::str::contains("HIT"))
+        .stdout(predicate::str::contains("MISS"))
+        .stdout(predicate::str::contains("yes"));
+
+    // `traces list --limit 1 --json`
+    let limit_out = Command::new(bin)
+        .args([
+            "traces",
+            "list",
+            "--limit",
+            "1",
+            "--json",
+            "--db-path",
+            &db_arg,
+        ])
+        .output()
+        .expect("limit output");
+    assert!(limit_out.status.success());
+    let limit_json: Vec<Value> = serde_json::from_slice(&limit_out.stdout).expect("valid json");
+    assert_eq!(limit_json.len(), 1);
+
+    // `traces list --tools-only --model mock-cli --json`
+    let tools_out = Command::new(bin)
+        .args([
+            "traces",
+            "list",
+            "--tools-only",
+            "--model",
+            "mock-cli",
+            "--json",
+            "--db-path",
+            &db_arg,
+        ])
+        .output()
+        .expect("tools output");
+    assert!(tools_out.status.success());
+    let tools_json: Vec<Value> = serde_json::from_slice(&tools_out.stdout).expect("valid json");
+    assert_eq!(tools_json.len(), 1);
+    assert_eq!(tools_json[0]["id"], tool_id);
+    assert_eq!(tools_json[0]["has_tool_calls"], true);
+
+    // `traces show`
+    Command::new(bin)
+        .args(["traces", "show", &tool_id, "--db-path", &db_arg])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&tool_id))
+        .stdout(predicate::str::contains("Request JSON"))
+        .stdout(predicate::str::contains("Tool Calls"))
+        .stdout(predicate::str::contains("get_weather"))
+        .stdout(predicate::str::contains("Tunis"));
+
+    Command::new(bin)
+        .args(["traces", "show", "nonexistent-id", "--db-path", &db_arg])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not found"));
+
+    // `traces export --format curl|json|md`
+    Command::new(bin)
+        .args([
+            "traces",
+            "export",
+            &tool_id,
+            "--format",
+            "curl",
+            "--db-path",
+            &db_arg,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("curl -sS -N"))
+        .stdout(predicate::str::contains("Content-Type: application/json"))
+        .stdout(predicate::str::contains("get_weather"));
+
+    let export_json_out = Command::new(bin)
+        .args([
+            "traces",
+            "export",
+            &tool_id,
+            "--format",
+            "json",
+            "--db-path",
+            &db_arg,
+        ])
+        .output()
+        .expect("export json");
+    assert!(export_json_out.status.success());
+    let exported: Value = serde_json::from_slice(&export_json_out.stdout).expect("valid json");
+    assert_eq!(exported["id"], tool_id);
+    assert_eq!(exported["tool_calls"][0]["function"]["name"], "get_weather");
+
+    Command::new(bin)
+        .args([
+            "traces",
+            "export",
+            &tool_id,
+            "--format",
+            "md",
+            "--db-path",
+            &db_arg,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("# llmtap Trace"))
+        .stdout(predicate::str::contains("## Request"))
+        .stdout(predicate::str::contains("## Tool Calls"))
+        .stdout(predicate::str::contains("get_weather"));
+}
+
+#[tokio::test]
+async fn cli_replay_executes_against_alternate_backend_and_persists_trace() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("cli_replay.db");
+    let cfg_path = dir.path().join("llmtap.toml");
+
+    let slow = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-slow".to_string(),
+        ttft_ms: 80,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("slow mock starts");
+    let fast = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-fast".to_string(),
+        ttft_ms: 10,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("fast mock starts");
+
+    let config_toml = format!(
+        r#"[server]
+bind = "127.0.0.1:0"
+
+[cache]
+mode = "deterministic"
+db_path = "{}"
+
+[[backends]]
+name = "slow"
+base_url = "{}"
+health_path = "/health"
+timeout_ms = 10000
+
+[[backends]]
+name = "fast"
+base_url = "{}"
+health_path = "/health"
+timeout_ms = 10000
+"#,
+        db_path.display(),
+        slow.base_url(),
+        fast.base_url()
+    );
+    std::fs::write(&cfg_path, &config_toml).expect("write config");
+
+    let cfg = Config::from_toml_str(&config_toml).expect("config parses");
+    let (proxy, _state) = spawn_proxy_server_with_state(cfg)
+        .await
+        .expect("proxy starts");
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "mock-slow",
+            "messages": [{"role": "user", "content": "Replay me fast"}]
+        }))
+        .send()
+        .await
+        .expect("initial req");
+    let orig_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("orig trace id")
+        .to_string();
+    let _ = resp.bytes().await.expect("orig body");
+    proxy.shutdown().await.expect("proxy shutdown");
+
+    let bin = env!("CARGO_BIN_EXE_llmtap");
+    let cfg_arg = cfg_path.to_str().expect("utf8 cfg").to_string();
+    let db_arg = db_path.to_str().expect("utf8 db").to_string();
+    let orig_clone = orig_id.clone();
+
+    tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "replay",
+                &orig_clone,
+                "--backend",
+                "fast",
+                "--model",
+                "mock-fast",
+                "--config",
+                &cfg_arg,
+                "--db-path",
+                &db_arg,
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Replayed Trace:"))
+            .stdout(predicate::str::contains("fast / mock-fast"))
+            .stdout(predicate::str::contains("Total"))
+            .stdout(predicate::str::contains("Mock response from llmtap"));
+    })
+    .await
+    .expect("replay task joins");
+
+    let storage = Storage::open(&db_path).await.expect("open db");
+    let traces = storage
+        .list_traces(TraceQuery {
+            limit: 10,
+            model: None,
+            tools_only: false,
+        })
+        .await
+        .expect("list traces");
+    assert_eq!(traces.len(), 2);
+    assert!(traces
+        .iter()
+        .any(|t| t.id == orig_id && t.backend == "slow" && t.model == "mock-slow"));
+    assert!(traces
+        .iter()
+        .any(|t| t.id != orig_id && t.backend == "fast" && t.model == "mock-fast"));
+
+    slow.shutdown().await.expect("slow shutdown");
+    fast.shutdown().await.expect("fast shutdown");
+}
+
+#[tokio::test]
+async fn cli_cache_stats_clear_help_and_loopback_allow_lan() {
+    let bin = env!("CARGO_BIN_EXE_llmtap");
+
+    // 1. `--help` lists all subcommands.
+    Command::new(bin)
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("serve"))
+        .stdout(predicate::str::contains("mock-server"))
+        .stdout(predicate::str::contains("bench"))
+        .stdout(predicate::str::contains("traces"))
+        .stdout(predicate::str::contains("replay"))
+        .stdout(predicate::str::contains("cache"));
+
+    // 2. `cache stats` and `cache clear` against a populated temp DB.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("cache_cli.db");
+    let db_arg = db_path.to_str().expect("utf8 db").to_string();
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-cache".to_string(),
+        ttft_ms: 0,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+    let (proxy, _state) = spawn_proxy_server_with_state(build_config(
+        vec![BackendConfig {
+            name: "mock".to_string(),
+            base_url: mock.base_url(),
+            health_path: "/health".to_string(),
+            timeout_ms: 5000,
+        }],
+        Vec::new(),
+        db_path.clone(),
+    ))
+    .await
+    .expect("proxy starts");
+    let _ = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "mock-cache",
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "cache me"}]
+        }))
+        .send()
+        .await
+        .expect("req")
+        .bytes()
+        .await
+        .expect("body");
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+
+    Command::new(bin)
+        .args(["cache", "stats", "--db-path", &db_arg])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Cache entries:  1"));
+    Command::new(bin)
+        .args([
+            "cache",
+            "clear",
+            "--older-than-days",
+            "7",
+            "--db-path",
+            &db_arg,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Cleared 0 cache entries"));
+    Command::new(bin)
+        .args(["cache", "clear", "--db-path", &db_arg])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Cleared 1 cache entries"));
+
+    // 3. Loopback guard rejects 0.0.0.0:0 without --allow-lan.
+    Command::new(bin)
+        .args(["serve", "--headless", "--bind", "0.0.0.0:0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--allow-lan"));
+
+    // 4. With --allow-lan, 0.0.0.0:0 is accepted and starts listening.
+    let lan_db = dir.path().join("lan.db");
+    let mut child = ChildGuard(
+        std::process::Command::new(bin)
+            .args([
+                "serve",
+                "--headless",
+                "--bind",
+                "0.0.0.0:0",
+                "--allow-lan",
+                "--db-path",
+                lan_db.to_str().expect("utf8 lan db"),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn serve --allow-lan"),
+    );
+
+    let stdout = child.0.stdout.take().expect("piped stdout");
+    let listening_line = tokio::task::spawn_blocking(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) > 0
+                && line.contains("llmtap proxy listening")
+            {
+                return Some(line);
+            }
+        }
+        None
+    })
+    .await
+    .expect("read task joins");
+
+    assert!(
+        listening_line.is_some(),
+        "expected serve --allow-lan to start listening on 0.0.0.0:0"
+    );
+}
