@@ -906,3 +906,424 @@ async fn background_health_prober_marks_killed_primary_and_routes_directly_to_fa
     proxy.shutdown().await.expect("proxy shutdown");
     fallback.shutdown().await.expect("fallback shutdown");
 }
+
+#[tokio::test]
+async fn pre_byte_timeout_failover_gives_fallback_full_timeout_budget() {
+    let p_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind p");
+    let p_addr = p_listener.local_addr().expect("p addr");
+    let p_app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                Json(json!({
+                    "id": "p-late",
+                    "object": "chat.completion",
+                    "model": "p-model",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "too late"}}]
+                }))
+            }),
+        );
+    let (p_tx, p_rx) = oneshot::channel::<()>();
+    let p_handle = tokio::spawn(async move {
+        let _ = axum::serve(p_listener, p_app)
+            .with_graceful_shutdown(async move {
+                let _ = p_rx.await;
+            })
+            .await;
+    });
+
+    // Fallback sends headers immediately and delays body by 120ms.
+    // Primary consumes ~200ms before timing out; fallback has timeout_ms=250 so only a
+    // per-candidate attempt budget allows its 120ms body to complete cleanly.
+    let fb_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fb");
+    let fb_addr = fb_listener.local_addr().expect("fb addr");
+    let fb_app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                let payload = json!({
+                    "id": "fb-ok",
+                    "object": "chat.completion",
+                    "model": "fb-model",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "from fallback"}}]
+                })
+                .to_string();
+                let stream = futures_util::stream::once(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from(payload))
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from_stream(stream))
+                    .expect("delayed json response")
+            }),
+        );
+    let (fb_tx, fb_rx) = oneshot::channel::<()>();
+    let fb_handle = tokio::spawn(async move {
+        let _ = axum::serve(fb_listener, fb_app)
+            .with_graceful_shutdown(async move {
+                let _ = fb_rx.await;
+            })
+            .await;
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = base_config(
+        vec![
+            BackendConfig {
+                name: "primary".to_string(),
+                base_url: format!("http://{p_addr}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 200,
+            },
+            BackendConfig {
+                name: "fallback".to_string(),
+                base_url: format!("http://{fb_addr}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 250,
+            },
+        ],
+        vec![RouteConfig {
+            alias: "fast".to_string(),
+            primary: Some(RouteTarget {
+                backend: "primary".to_string(),
+                model: "p-model".to_string(),
+            }),
+            fallback: vec![RouteTarget {
+                backend: "fallback".to_string(),
+                model: "fb-model".to_string(),
+            }],
+            max_prompt_chars: None,
+            short_target: None,
+            long_target: None,
+        }],
+    );
+    cfg.cache.db_path = dir.path().join("timeout_budget.db");
+
+    let (proxy, state) = spawn_proxy_server_with_state(cfg)
+        .await
+        .expect("proxy starts");
+
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "messages": [{"role": "user", "content": "Timeout budget failover"}]
+        }))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("fallback")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-llmtap-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("fb-model")
+    );
+    let trace_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("trace id")
+        .to_string();
+    let body: Value = resp.json().await.expect("valid json");
+    assert_eq!(body["model"], "fb-model");
+    assert_eq!(body["choices"][0]["message"]["content"], "from fallback");
+
+    let stored = state
+        .storage()
+        .get_trace(&trace_id)
+        .await
+        .expect("db lookup")
+        .expect("trace persisted");
+    assert_eq!(stored.backend, "fallback");
+    assert_eq!(stored.model, "fb-model");
+    assert_eq!(stored.status_code, 200);
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    let _ = p_tx.send(());
+    let _ = p_handle.await;
+    let _ = fb_tx.send(());
+    let _ = fb_handle.await;
+}
+
+#[tokio::test]
+async fn recovered_primary_is_not_shadowed_by_earlier_fallback_cache_entry() {
+    use std::sync::atomic::AtomicBool;
+
+    let primary_up = Arc::new(AtomicBool::new(false));
+    let p_flag_health = Arc::clone(&primary_up);
+    let p_flag_chat = Arc::clone(&primary_up);
+
+    let p_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind p");
+    let p_addr = p_listener.local_addr().expect("p addr");
+    let p_app = Router::new()
+        .route(
+            "/health",
+            get(move || {
+                let flag = Arc::clone(&p_flag_health);
+                async move {
+                    if flag.load(Ordering::SeqCst) {
+                        (StatusCode::OK, Json(json!({"status": "ok"})))
+                    } else {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"status": "down"})),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move || {
+                let flag = Arc::clone(&p_flag_chat);
+                async move {
+                    if flag.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "p-ok",
+                                "object": "chat.completion",
+                                "model": "p-model",
+                                "choices": [{"index": 0, "message": {"role": "assistant", "content": "from primary"}}]
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": {"message": "down"}})),
+                        )
+                    }
+                }
+            }),
+        );
+    let (p_tx, p_rx) = oneshot::channel::<()>();
+    let p_handle = tokio::spawn(async move {
+        let _ = axum::serve(p_listener, p_app)
+            .with_graceful_shutdown(async move {
+                let _ = p_rx.await;
+            })
+            .await;
+    });
+
+    let fallback = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "fb-model".to_string(),
+        ttft_ms: 0,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("fallback starts");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = base_config(
+        vec![
+            BackendConfig {
+                name: "primary".to_string(),
+                base_url: format!("http://{p_addr}"),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+            BackendConfig {
+                name: "fallback".to_string(),
+                base_url: fallback.base_url(),
+                health_path: "/health".to_string(),
+                timeout_ms: 5000,
+            },
+        ],
+        vec![RouteConfig {
+            alias: "fast".to_string(),
+            primary: Some(RouteTarget {
+                backend: "primary".to_string(),
+                model: "p-model".to_string(),
+            }),
+            fallback: vec![RouteTarget {
+                backend: "fallback".to_string(),
+                model: "fb-model".to_string(),
+            }],
+            max_prompt_chars: None,
+            short_target: None,
+            long_target: None,
+        }],
+    );
+    cfg.cache.db_path = dir.path().join("recovery_cache.db");
+
+    let (proxy, state) = spawn_proxy_server_with_state(cfg)
+        .await
+        .expect("proxy starts");
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", proxy.base_url());
+    let req_body = json!({
+        "model": "fast",
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "Cache shadowing check"}]
+    });
+
+    // 1. Primary down -> fails over to fallback (MISS), caches under fallback.
+    let r1 = client.post(&url).json(&req_body).send().await.expect("r1");
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(
+        r1.headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("fallback")
+    );
+    assert_eq!(
+        r1.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let _ = r1.bytes().await.expect("r1 body");
+
+    // 2. Primary recovers and passes health probe -> must NOT be shadowed by fallback's cache.
+    primary_up.store(true, Ordering::SeqCst);
+    state.router().probe_all().await;
+
+    let r2 = client.post(&url).json(&req_body).send().await.expect("r2");
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(
+        r2.headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("primary")
+    );
+    assert_eq!(
+        r2.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let body2: Value = r2.json().await.expect("r2 json");
+    assert_eq!(body2["choices"][0]["message"]["content"], "from primary");
+
+    // 3. Repeat hits primary cache.
+    let r3 = client.post(&url).json(&req_body).send().await.expect("r3");
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert_eq!(
+        r3.headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("primary")
+    );
+    assert_eq!(
+        r3.headers()
+            .get("x-llmtap-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    let body3: Value = r3.json().await.expect("r3 json");
+    assert_eq!(body3, body2);
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    fallback.shutdown().await.expect("fallback shutdown");
+    let _ = p_tx.send(());
+    let _ = p_handle.await;
+}
+
+#[tokio::test]
+async fn non_streaming_mid_body_failure_records_failed_trace_and_marks_unhealthy() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
+    let addr = listener.local_addr().expect("addr");
+    let tcp_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]);
+            if head.starts_with("GET /health ") {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}",
+                    )
+                    .await;
+                continue;
+            }
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"partial\":",
+                )
+                .await;
+            let _ = socket.flush().await;
+            drop(socket);
+            break;
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = base_config(
+        vec![BackendConfig {
+            name: "primary".to_string(),
+            base_url: format!("http://{addr}"),
+            health_path: "/health".to_string(),
+            timeout_ms: 5000,
+        }],
+        Vec::new(),
+    );
+    cfg.cache.db_path = dir.path().join("mid_body.db");
+
+    let (proxy, state) = spawn_proxy_server_with_state(cfg)
+        .await
+        .expect("proxy starts");
+
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "broken-model",
+            "messages": [{"role": "user", "content": "Trigger mid-body drop"}]
+        }))
+        .send()
+        .await
+        .expect("error response");
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let trace_id = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-llmtap-trace-id header")
+        .to_string();
+    assert_eq!(
+        resp.headers()
+            .get("x-llmtap-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("primary")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-llmtap-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("broken-model")
+    );
+
+    assert_eq!(
+        state.router().backend_status("primary"),
+        HealthStatus::Unhealthy
+    );
+    let stored = state
+        .storage()
+        .get_trace(&trace_id)
+        .await
+        .expect("db lookup")
+        .expect("failed trace persisted");
+    assert_eq!(stored.status_code, 502);
+    assert!(stored.error_msg.is_some());
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    let _ = tcp_task.await;
+}

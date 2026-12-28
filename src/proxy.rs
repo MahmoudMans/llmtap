@@ -334,43 +334,20 @@ impl ProxyState {
         requested_model: Option<&str>,
         prompt_chars: usize,
     ) -> Result<(&BackendConfig, String)> {
-        if let Some(model_name) = requested_model {
-            if let Some(route) = self.config.routes.iter().find(|r| r.alias == model_name) {
-                let target = if let (Some(max_chars), Some(short_t), Some(long_t)) = (
-                    route.max_prompt_chars,
-                    route.short_target.as_ref(),
-                    route.long_target.as_ref(),
-                ) {
-                    if prompt_chars <= max_chars {
-                        short_t
-                    } else {
-                        long_t
-                    }
-                } else if let Some(primary) = route.primary.as_ref() {
-                    primary
-                } else {
-                    return Err(LlmtapError::Config(format!(
-                        "route '{}' has no resolvable target",
-                        route.alias
-                    )));
-                };
-
-                let backend = self.find_backend(&target.backend).ok_or_else(|| {
-                    LlmtapError::NoHealthyBackends(format!(
-                        "backend '{}' referenced by route '{}' is not configured",
-                        target.backend, route.alias
-                    ))
-                })?;
-                return Ok((backend, target.model.clone()));
-            }
-        }
-
-        let default_backend =
-            self.config.backends.first().ok_or_else(|| {
-                LlmtapError::NoHealthyBackends("no backends configured".to_string())
-            })?;
-        let model = requested_model.unwrap_or("default").to_string();
-        Ok((default_backend, model))
+        let candidates = self
+            .router
+            .resolve_candidates(requested_model, prompt_chars)?;
+        let first = candidates
+            .into_iter()
+            .next()
+            .ok_or_else(|| LlmtapError::NoHealthyBackends("no backends configured".to_string()))?;
+        let backend = self.find_backend(&first.backend.name).ok_or_else(|| {
+            LlmtapError::NoHealthyBackends(format!(
+                "backend '{}' is not configured",
+                first.backend.name
+            ))
+        })?;
+        Ok((backend, first.model))
     }
 
     /// Replays a previously captured trace asynchronously against the same backend/model or an
@@ -1234,9 +1211,26 @@ async fn forward_endpoint(
 
     let cache_mode = state.cache_mode();
     let cache_decision = evaluate_cache_policy(cache_mode, &payload, &req_headers);
-    if cache_decision == CacheDecision::UseCache {
-        let mut saw_lookup = false;
-        for candidate in &candidates {
+    let cache_header = match cache_decision {
+        CacheDecision::UseCache => "MISS",
+        CacheDecision::Bypass { header } => header,
+    };
+
+    // Pre-byte failover loop: checks cache per candidate in health-priority order so a recovered
+    // primary is never shadowed by an earlier fallback cache entry, and only retries the next
+    // candidate before ANY response bytes are sent downstream.
+    let mut selected: Option<(
+        crate::router::ResolvedCandidate,
+        reqwest::Response,
+        StatusCode,
+        Duration,
+        Instant,
+        Option<String>,
+    )> = None;
+    let mut saw_cache_miss = false;
+    let total_candidates = candidates.len();
+    for (idx, candidate) in candidates.into_iter().enumerate() {
+        let candidate_cache_key = if cache_decision == CacheDecision::UseCache {
             let key = compute_cache_key(
                 &candidate.backend.name,
                 &candidate.model,
@@ -1348,35 +1342,21 @@ async fn forward_endpoint(
                     return Ok(response);
                 }
                 Ok(None) => {
-                    saw_lookup = true;
+                    saw_cache_miss = true;
                 }
                 Err(err) => {
                     tracing::warn!(cache_key = %key, error = %err, "cache lookup failed; falling through to upstream");
                 }
             }
-        }
-        if saw_lookup {
-            state.runtime_cache_misses.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+            Some(key)
+        } else {
+            None
+        };
 
-    let cache_header = match cache_decision {
-        CacheDecision::UseCache => "MISS",
-        CacheDecision::Bypass { header } => header,
-    };
-
-    // Pre-byte failover loop: only retries next candidate before ANY response bytes are sent.
-    let mut selected: Option<(
-        crate::router::ResolvedCandidate,
-        reqwest::Response,
-        StatusCode,
-        Duration,
-    )> = None;
-    let total_candidates = candidates.len();
-    for (idx, candidate) in candidates.into_iter().enumerate() {
         let is_last = idx + 1 == total_candidates;
         let url = join_url(&candidate.backend.base_url, path);
         let timeout = Duration::from_millis(candidate.backend.timeout_ms.max(1));
+        let attempt_start = Instant::now();
 
         let mut candidate_payload = payload.clone();
         if let Some(obj) = candidate_payload.as_object_mut() {
@@ -1409,7 +1389,22 @@ async fn forward_endpoint(
                     );
                     continue;
                 }
+                if saw_cache_miss {
+                    state.runtime_cache_misses.fetch_add(1, Ordering::Relaxed);
+                }
                 let status_code = if is_timeout { 504 } else { 502 };
+                let err_val = if is_timeout {
+                    LlmtapError::UpstreamTimeout(msg.clone())
+                } else {
+                    LlmtapError::UpstreamTransport(msg.clone())
+                };
+                let err_resp = error_response_with_trace_headers(
+                    err_val,
+                    &trace_id,
+                    &candidate.backend.name,
+                    &candidate.model,
+                    cache_header,
+                );
                 let failed_trace = CompletedTrace {
                     id: trace_id,
                     ts: Utc::now().to_rfc3339(),
@@ -1433,9 +1428,9 @@ async fn forward_endpoint(
                     assembled_text: String::new(),
                     tool_calls: Vec::new(),
                     tool_calls_json: None,
-                    error_msg: Some(msg.clone()),
+                    error_msg: Some(msg),
                     request_headers: captured_request_headers,
-                    response_headers: Vec::new(),
+                    response_headers: capture_response_headers(err_resp.headers()),
                     raw_sse_chunks: Vec::new(),
                     raw_sse_truncated: false,
                     malformed_sse_chunks: 0,
@@ -1446,11 +1441,7 @@ async fn forward_endpoint(
                     .insert_trace(StoredTrace::from(&failed_trace))
                     .await;
                 state.record_trace(failed_trace);
-                return Err(if is_timeout {
-                    LlmtapError::UpstreamTimeout(msg)
-                } else {
-                    LlmtapError::UpstreamTransport(msg)
-                });
+                return Ok(err_resp);
             }
             Err(_) => {
                 state.router.mark_unhealthy(&candidate.backend.name);
@@ -1468,6 +1459,16 @@ async fn forward_endpoint(
                     );
                     continue;
                 }
+                if saw_cache_miss {
+                    state.runtime_cache_misses.fetch_add(1, Ordering::Relaxed);
+                }
+                let err_resp = error_response_with_trace_headers(
+                    LlmtapError::UpstreamTimeout(msg.clone()),
+                    &trace_id,
+                    &candidate.backend.name,
+                    &candidate.model,
+                    cache_header,
+                );
                 let failed_trace = CompletedTrace {
                     id: trace_id,
                     ts: Utc::now().to_rfc3339(),
@@ -1491,9 +1492,9 @@ async fn forward_endpoint(
                     assembled_text: String::new(),
                     tool_calls: Vec::new(),
                     tool_calls_json: None,
-                    error_msg: Some(msg.clone()),
+                    error_msg: Some(msg),
                     request_headers: captured_request_headers,
-                    response_headers: Vec::new(),
+                    response_headers: capture_response_headers(err_resp.headers()),
                     raw_sse_chunks: Vec::new(),
                     raw_sse_truncated: false,
                     malformed_sse_chunks: 0,
@@ -1504,7 +1505,7 @@ async fn forward_endpoint(
                     .insert_trace(StoredTrace::from(&failed_trace))
                     .await;
                 state.record_trace(failed_trace);
-                return Err(LlmtapError::UpstreamTimeout(msg));
+                return Ok(err_resp);
             }
         };
 
@@ -1524,15 +1525,26 @@ async fn forward_endpoint(
         } else if status.is_success() {
             state.router.mark_healthy(
                 &candidate.backend.name,
-                req_start.elapsed().as_millis() as u64,
+                attempt_start.elapsed().as_millis() as u64,
             );
         }
 
-        selected = Some((candidate, upstream_resp, status, timeout));
+        selected = Some((
+            candidate,
+            upstream_resp,
+            status,
+            timeout,
+            attempt_start,
+            candidate_cache_key,
+        ));
         break;
     }
 
-    let Some((winner, upstream_resp, status, timeout)) = selected else {
+    if saw_cache_miss {
+        state.runtime_cache_misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let Some((winner, upstream_resp, status, timeout, attempt_start, cache_key)) = selected else {
         return Err(LlmtapError::NoHealthyBackends(
             "all candidate backends failed".to_string(),
         ));
@@ -1541,16 +1553,6 @@ async fn forward_endpoint(
     let backend_name = winner.backend.name;
     let resolved_model = winner.model;
     let request_json = original_request_json;
-    let cache_key = if cache_decision == CacheDecision::UseCache {
-        Some(compute_cache_key(
-            &backend_name,
-            &resolved_model,
-            wants_stream,
-            &payload,
-        ))
-    } else {
-        None
-    };
 
     // Inspect upstream content-type BEFORE sending any body bytes downstream.
     let content_type = upstream_resp.headers().get(header::CONTENT_TYPE).cloned();
@@ -1617,28 +1619,111 @@ async fn forward_endpoint(
         return Ok(response);
     }
 
-    let body_timeout = timeout
-        .saturating_sub(req_start.elapsed())
-        .max(Duration::from_millis(1));
-    let resp_bytes = tokio::time::timeout(body_timeout, upstream_resp.bytes())
-        .await
-        .map_err(|_| {
-            LlmtapError::UpstreamTimeout(format!(
+    let mut resp_bytes = Vec::new();
+    let mut body_stream = upstream_resp.bytes_stream();
+    let mut body_err: Option<(u16, LlmtapError)> = None;
+    let deadline = attempt_start + timeout;
+
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or(Duration::ZERO);
+        if remaining.is_zero() {
+            let msg = format!(
                 "backend '{backend_name}' body timed out after {}ms",
                 timeout.as_millis()
-            ))
-        })?
-        .map_err(|err| {
-            if err.is_timeout() {
-                LlmtapError::UpstreamTimeout(format!(
-                    "backend '{backend_name}' body timed out: {err}"
-                ))
-            } else {
-                LlmtapError::UpstreamTransport(format!(
-                    "backend '{backend_name}' body read failed: {err}"
-                ))
+            );
+            body_err = Some((504, LlmtapError::UpstreamTimeout(msg)));
+            break;
+        }
+        match tokio::time::timeout(remaining, body_stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                if resp_bytes.len().saturating_add(chunk.len()) > MAX_REQUEST_BODY_BYTES {
+                    let msg = format!(
+                        "backend '{backend_name}' response body exceeded {} byte limit",
+                        MAX_REQUEST_BODY_BYTES
+                    );
+                    body_err = Some((502, LlmtapError::UpstreamTransport(msg)));
+                    break;
+                }
+                resp_bytes.extend_from_slice(&chunk);
             }
-        })?;
+            Ok(Some(Err(err))) => {
+                let is_timeout = err.is_timeout();
+                let msg = if is_timeout {
+                    format!("backend '{backend_name}' body timed out: {err}")
+                } else {
+                    format!("backend '{backend_name}' body read failed: {err}")
+                };
+                let mapped = if is_timeout {
+                    (504, LlmtapError::UpstreamTimeout(msg))
+                } else {
+                    (502, LlmtapError::UpstreamTransport(msg))
+                };
+                body_err = Some(mapped);
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                let msg = format!(
+                    "backend '{backend_name}' body timed out after {}ms",
+                    timeout.as_millis()
+                );
+                body_err = Some((504, LlmtapError::UpstreamTimeout(msg)));
+                break;
+            }
+        }
+    }
+
+    if let Some((err_status, err)) = body_err {
+        state.router.mark_unhealthy(&backend_name);
+        let msg = err.to_string();
+        let err_resp = error_response_with_trace_headers(
+            err,
+            &trace_id,
+            &backend_name,
+            &resolved_model,
+            cache_header,
+        );
+        let failed_trace = CompletedTrace {
+            id: trace_id,
+            ts: Utc::now().to_rfc3339(),
+            backend: backend_name,
+            model: resolved_model,
+            endpoint: path.to_string(),
+            stream: wants_stream,
+            cache_hit: false,
+            status_code: err_status,
+            ttft_ms: None,
+            total_ms: req_start.elapsed().as_secs_f64() * 1000.0,
+            itl_p50_ms: None,
+            itl_p95_ms: None,
+            prompt_tokens: estimate_tokens_from_bytes(prompt_bytes),
+            completion_tokens: 0,
+            usage_estimated: true,
+            tok_per_sec: None,
+            has_tool_calls: false,
+            request_json,
+            response_json: None,
+            assembled_text: String::new(),
+            tool_calls: Vec::new(),
+            tool_calls_json: None,
+            error_msg: Some(msg),
+            request_headers: captured_request_headers,
+            response_headers: capture_response_headers(err_resp.headers()),
+            raw_sse_chunks: Vec::new(),
+            raw_sse_truncated: false,
+            malformed_sse_chunks: 0,
+            saw_done: false,
+        };
+        let _ = state
+            .storage
+            .insert_trace(StoredTrace::from(&failed_trace))
+            .await;
+        state.record_trace(failed_trace);
+        return Ok(err_resp);
+    }
+
     let elapsed = req_start.elapsed();
     let total_ms = elapsed.as_secs_f64() * 1000.0;
     let ttft_header_ms = elapsed.as_millis();
@@ -1962,6 +2047,22 @@ fn insert_header_safe(headers: &mut axum::http::HeaderMap, name: &'static str, v
     if let Ok(header_value) = HeaderValue::from_str(value) {
         headers.insert(name, header_value);
     }
+}
+
+fn error_response_with_trace_headers(
+    err: LlmtapError,
+    trace_id: &str,
+    backend: &str,
+    model: &str,
+    cache_header: &str,
+) -> Response {
+    let mut response = err.into_response();
+    let headers = response.headers_mut();
+    insert_header_safe(headers, HEADER_TRACE_ID, trace_id);
+    insert_header_safe(headers, HEADER_BACKEND, backend);
+    insert_header_safe(headers, HEADER_MODEL, model);
+    insert_header_safe(headers, HEADER_CACHE, cache_header);
+    response
 }
 
 fn capture_request_headers(headers: &HeaderMap) -> Vec<(String, String)> {
