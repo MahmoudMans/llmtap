@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderMap;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -318,55 +318,10 @@ impl Storage {
             })?
         };
 
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=5000;
-             PRAGMA synchronous=NORMAL;",
-        )
-        .map_err(|err| LlmtapError::Storage(format!("failed to configure WAL PRAGMAs: {err}")))?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(|err| LlmtapError::Storage(format!("failed to set busy_timeout: {err}")))?;
 
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS traces (
-                 id TEXT PRIMARY KEY,
-                 ts TEXT NOT NULL,
-                 backend TEXT NOT NULL,
-                 model TEXT NOT NULL,
-                 endpoint TEXT NOT NULL,
-                 stream INTEGER NOT NULL,
-                 cache_hit INTEGER NOT NULL,
-                 status_code INTEGER NOT NULL,
-                 ttft_ms REAL,
-                 total_ms REAL NOT NULL,
-                 itl_p50_ms REAL,
-                 itl_p95_ms REAL,
-                 prompt_tokens INTEGER NOT NULL,
-                 completion_tokens INTEGER NOT NULL,
-                 usage_estimated INTEGER NOT NULL,
-                 tok_per_sec REAL,
-                 has_tool_calls INTEGER NOT NULL,
-                 request_json TEXT NOT NULL,
-                 response_json TEXT,
-                 assembled_text TEXT NOT NULL,
-                 tool_calls_json TEXT,
-                 error_msg TEXT
-             );
-             CREATE INDEX IF NOT EXISTS idx_traces_ts ON traces (ts DESC);
-             CREATE INDEX IF NOT EXISTS idx_traces_model ON traces (model);
-
-             CREATE TABLE IF NOT EXISTS cache (
-                 cache_key TEXT PRIMARY KEY,
-                 model TEXT NOT NULL,
-                 is_stream INTEGER NOT NULL,
-                 response_headers_json TEXT NOT NULL,
-                 payload_blob BLOB NOT NULL,
-                 created_at INTEGER NOT NULL,
-                 last_hit_at INTEGER NOT NULL,
-                 hit_count INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_cache_last_hit_at ON cache (last_hit_at ASC);
-             CREATE INDEX IF NOT EXISTS idx_cache_created_at ON cache (created_at ASC);",
-        )
-        .map_err(|err| LlmtapError::Storage(format!("failed to initialize schema: {err}")))?;
+        configure_wal_and_schema(&conn)?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -390,20 +345,7 @@ impl Storage {
     /// Returns a strictly monotonic UTC microsecond timestamp so rapid cache inserts/hits never
     /// tie on `last_hit_at`.
     pub fn next_timestamp_us(&self) -> i64 {
-        let now_us = current_unix_micros();
-        let mut prev = self.last_ts_us.load(Ordering::Relaxed);
-        loop {
-            let next = now_us.max(prev.saturating_add(1));
-            match self.last_ts_us.compare_exchange_weak(
-                prev,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return next,
-                Err(actual) => prev = actual,
-            }
-        }
+        monotonic_timestamp_us(&self.last_ts_us)
     }
 
     async fn run_blocking<T, F>(&self, op: F) -> Result<T>
@@ -573,10 +515,11 @@ impl Storage {
     /// `hit_count` atomically on a hit.
     pub async fn cache_get(&self, cache_key: &str, ttl_secs: u64) -> Result<Option<CacheEntry>> {
         let key = cache_key.to_string();
-        let now_us = self.next_timestamp_us();
+        let last_ts_us = Arc::clone(&self.last_ts_us);
         let ttl_us = secs_to_micros_clamped(ttl_secs);
 
         self.run_blocking(move |conn| {
+            let now_us = monotonic_timestamp_us(&last_ts_us);
             let entry = conn
                 .query_row(
                     "SELECT cache_key, model, is_stream, response_headers_json, payload_blob,
@@ -593,32 +536,55 @@ impl Storage {
             };
 
             if ttl_secs == 0 || now_us.saturating_sub(entry.created_at) >= ttl_us {
-                conn.execute(
-                    "DELETE FROM cache WHERE cache_key = ?1",
-                    params![entry.cache_key],
-                )
+                if ttl_secs == 0 {
+                    conn.execute(
+                        "DELETE FROM cache WHERE cache_key = ?1",
+                        params![entry.cache_key],
+                    )
+                } else {
+                    let expired_cutoff = now_us.saturating_sub(ttl_us);
+                    conn.execute(
+                        "DELETE FROM cache WHERE cache_key = ?1 AND created_at <= ?2",
+                        params![entry.cache_key, expired_cutoff],
+                    )
+                }
                 .map_err(|err| {
                     LlmtapError::Storage(format!("failed to delete expired cache row: {err}"))
                 })?;
                 return Ok(None);
             }
 
-            conn.execute(
-                "UPDATE cache SET last_hit_at = ?1, hit_count = hit_count + 1 WHERE cache_key = ?2",
-                params![now_us, entry.cache_key],
-            )
-            .map_err(|err| {
-                LlmtapError::Storage(format!("failed to update cache hit stats: {err}"))
-            })?;
-            entry.last_hit_at = now_us;
-            entry.hit_count = entry.hit_count.saturating_add(1);
+            let updated: Option<(i64, i64)> = conn
+                .query_row(
+                    "UPDATE cache
+                     SET last_hit_at = MAX(last_hit_at, ?1), hit_count = hit_count + 1
+                     WHERE cache_key = ?2
+                     RETURNING last_hit_at, hit_count",
+                    params![now_us, entry.cache_key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|err| {
+                    LlmtapError::Storage(format!("failed to update cache hit stats: {err}"))
+                })?;
+            if let Some((last_hit_at, hit_count_i64)) = updated {
+                entry.last_hit_at = last_hit_at;
+                entry.hit_count = u64::try_from(hit_count_i64).unwrap_or(0);
+            } else {
+                entry.last_hit_at = entry.last_hit_at.max(now_us);
+                entry.hit_count = entry.hit_count.saturating_add(1);
+            }
             Ok(Some(entry))
         })
         .await
     }
 
-    /// Inserts or replaces a cache entry, purges expired rows, and evicts least-recently-hit rows
+    /// Inserts or updates a cache entry, purges expired rows, and evicts least-recently-hit rows
     /// (`last_hit_at ASC`) when total entries exceed `max_entries`.
+    ///
+    /// Expired entries are purged before the upsert so a post-expiry write starts fresh with
+    /// `hit_count = 0`, whereas concurrent stampede writes to an already-live entry preserve
+    /// accumulated `hit_count` and never move `last_hit_at` backwards.
     #[allow(clippy::too_many_arguments)]
     pub async fn cache_put(
         &self,
@@ -633,12 +599,13 @@ impl Storage {
         if max_entries == 0 || ttl_secs == 0 {
             return Ok(());
         }
-        let now_us = self.next_timestamp_us();
+        let last_ts_us = Arc::clone(&self.last_ts_us);
         let ttl_us = secs_to_micros_clamped(ttl_secs);
 
         self.run_blocking(move |conn| {
+            let now_us = monotonic_timestamp_us(&last_ts_us);
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| LlmtapError::Storage(format!("failed to begin cache tx: {err}")))?;
 
             let expired_cutoff = now_us.saturating_sub(ttl_us);
@@ -649,10 +616,17 @@ impl Storage {
             .map_err(|err| LlmtapError::Storage(format!("failed to purge expired cache: {err}")))?;
 
             tx.execute(
-                "INSERT OR REPLACE INTO cache (
+                "INSERT INTO cache (
                      cache_key, model, is_stream, response_headers_json, payload_blob,
                      created_at, last_hit_at, hit_count
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0)
+                 ON CONFLICT(cache_key) DO UPDATE SET
+                     model = excluded.model,
+                     is_stream = excluded.is_stream,
+                     response_headers_json = excluded.response_headers_json,
+                     payload_blob = excluded.payload_blob,
+                     created_at = excluded.created_at,
+                     last_hit_at = MAX(cache.last_hit_at, excluded.last_hit_at)",
                 params![
                     cache_key,
                     model,
@@ -733,8 +707,9 @@ impl Storage {
     /// Deletes all cache entries (when `older_than_days` is `None`) or entries created at or before
     /// `now - older_than_days * 86_400s`. Returns the number of deleted entries.
     pub async fn cache_clear(&self, older_than_days: Option<u64>) -> Result<u64> {
-        let now_us = self.next_timestamp_us();
+        let last_ts_us = Arc::clone(&self.last_ts_us);
         self.run_blocking(move |conn| {
+            let now_us = monotonic_timestamp_us(&last_ts_us);
             let deleted = match older_than_days {
                 None => conn.execute("DELETE FROM cache", []),
                 Some(days) => {
@@ -752,6 +727,98 @@ impl Storage {
         })
         .await
     }
+}
+
+fn is_sqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
+                ..
+            },
+            _
+        )
+    )
+}
+
+fn configure_wal_and_schema(conn: &Connection) -> Result<()> {
+    const MAX_INIT_ATTEMPTS: usize = 20;
+    for attempt in 0..MAX_INIT_ATTEMPTS {
+        let pragma_res = conn.execute_batch(
+            "PRAGMA busy_timeout=5000;
+             PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;",
+        );
+        match pragma_res {
+            Ok(()) => break,
+            Err(err) if is_sqlite_busy_or_locked(&err) && attempt + 1 < MAX_INIT_ATTEMPTS => {
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1)));
+            }
+            Err(err) => {
+                return Err(LlmtapError::Storage(format!(
+                    "failed to configure WAL PRAGMAs: {err}"
+                )));
+            }
+        }
+    }
+
+    for attempt in 0..MAX_INIT_ATTEMPTS {
+        let schema_res = conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS traces (
+                 id TEXT PRIMARY KEY,
+                 ts TEXT NOT NULL,
+                 backend TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 endpoint TEXT NOT NULL,
+                 stream INTEGER NOT NULL,
+                 cache_hit INTEGER NOT NULL,
+                 status_code INTEGER NOT NULL,
+                 ttft_ms REAL,
+                 total_ms REAL NOT NULL,
+                 itl_p50_ms REAL,
+                 itl_p95_ms REAL,
+                 prompt_tokens INTEGER NOT NULL,
+                 completion_tokens INTEGER NOT NULL,
+                 usage_estimated INTEGER NOT NULL,
+                 tok_per_sec REAL,
+                 has_tool_calls INTEGER NOT NULL,
+                 request_json TEXT NOT NULL,
+                 response_json TEXT,
+                 assembled_text TEXT NOT NULL,
+                 tool_calls_json TEXT,
+                 error_msg TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_traces_ts ON traces (ts DESC);
+             CREATE INDEX IF NOT EXISTS idx_traces_model ON traces (model);
+
+             CREATE TABLE IF NOT EXISTS cache (
+                 cache_key TEXT PRIMARY KEY,
+                 model TEXT NOT NULL,
+                 is_stream INTEGER NOT NULL,
+                 response_headers_json TEXT NOT NULL,
+                 payload_blob BLOB NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 last_hit_at INTEGER NOT NULL,
+                 hit_count INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_cache_last_hit_at ON cache (last_hit_at ASC);
+             CREATE INDEX IF NOT EXISTS idx_cache_created_at ON cache (created_at ASC);",
+        );
+        match schema_res {
+            Ok(()) => return Ok(()),
+            Err(err) if is_sqlite_busy_or_locked(&err) && attempt + 1 < MAX_INIT_ATTEMPTS => {
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1)));
+            }
+            Err(err) => {
+                return Err(LlmtapError::Storage(format!(
+                    "failed to initialize schema: {err}"
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn sqlite_total_disk_bytes(db_path: &Path) -> u64 {
@@ -818,6 +885,18 @@ fn row_to_cache_entry(row: &Row<'_>) -> rusqlite::Result<CacheEntry> {
 
 fn secs_to_micros_clamped(secs: u64) -> i64 {
     i64::try_from(secs.saturating_mul(1_000_000)).unwrap_or(i64::MAX)
+}
+
+fn monotonic_timestamp_us(last_ts_us: &AtomicI64) -> i64 {
+    let now_us = current_unix_micros();
+    let mut prev = last_ts_us.load(Ordering::Relaxed);
+    loop {
+        let next = now_us.max(prev.saturating_add(1));
+        match last_ts_us.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
 }
 
 fn current_unix_micros() -> i64 {
@@ -1236,5 +1315,152 @@ mod tests {
         assert_ne!(k_base, k_dim);
         assert_ne!(k_base, k_fmt);
         assert_ne!(k_dim, k_fmt);
+    }
+
+    #[tokio::test]
+    async fn concurrent_multi_connection_open_and_io_never_returns_sqlite_busy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("multi_open.db");
+
+        let mut handles = Vec::new();
+        for i in 0..16usize {
+            let path = db_path.clone();
+            handles.push(tokio::spawn(async move {
+                let st = Storage::open(&path)
+                    .await
+                    .unwrap_or_else(|e| panic!("open #{i} failed: {e}"));
+                let trace = sample_trace(
+                    &format!("multi-{i:02}"),
+                    &format!("2026-12-28T00:00:{i:02}Z"),
+                    "mock-fast",
+                    false,
+                );
+                st.insert_trace(trace)
+                    .await
+                    .unwrap_or_else(|e| panic!("insert #{i} failed: {e}"));
+                st.cache_put(
+                    format!("key-{i}"),
+                    "mock-fast".to_string(),
+                    false,
+                    "{}".to_string(),
+                    b"val".to_vec(),
+                    64,
+                    3600,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("put #{i} failed: {e}"));
+                let hit = st
+                    .cache_get(&format!("key-{i}"), 3600)
+                    .await
+                    .unwrap_or_else(|e| panic!("get #{i} failed: {e}"))
+                    .expect("hit exists");
+                assert_eq!(hit.hit_count, 1);
+            }));
+        }
+        for h in handles {
+            h.await.expect("join");
+        }
+
+        let verifier = Storage::open(&db_path).await.expect("reopen");
+        assert_eq!(
+            verifier.journal_mode().await.expect("wal").to_lowercase(),
+            "wal"
+        );
+        let stats = verifier.cache_stats().await.expect("stats");
+        assert_eq!(stats.trace_count, 16);
+        assert_eq!(stats.entries, 16);
+        assert_eq!(stats.total_hits, 16);
+    }
+
+    #[tokio::test]
+    async fn cache_put_preserves_hit_count_on_unexpired_upsert_and_resets_after_expiry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(dir.path().join("stampede.db"))
+            .await
+            .expect("open storage");
+
+        storage
+            .cache_put(
+                "k-hot".into(),
+                "m1".into(),
+                false,
+                "{}".into(),
+                b"v1".to_vec(),
+                10,
+                3600,
+            )
+            .await
+            .expect("initial put");
+
+        for expected in 1..=5u64 {
+            let hit = storage
+                .cache_get("k-hot", 3600)
+                .await
+                .expect("get")
+                .expect("present");
+            assert_eq!(hit.hit_count, expected);
+        }
+
+        // Simulate a concurrent in-flight miss finishing after 5 cache hits already landed.
+        storage
+            .cache_put(
+                "k-hot".into(),
+                "m1".into(),
+                false,
+                "{}".into(),
+                b"v2".to_vec(),
+                10,
+                3600,
+            )
+            .await
+            .expect("stampede upsert");
+
+        let stats = storage.cache_stats().await.expect("stats after upsert");
+        assert_eq!(stats.entries, 1);
+        assert_eq!(
+            stats.total_hits, 5,
+            "concurrent upsert on unexpired entry must preserve accumulated hit_count"
+        );
+        let after = storage
+            .cache_get("k-hot", 3600)
+            .await
+            .expect("get after upsert")
+            .expect("present");
+        assert_eq!(after.hit_count, 6);
+        assert_eq!(after.payload_blob, b"v2");
+
+        // Backdate entry past TTL and put again -> expired row is purged first so hit_count resets to 0.
+        let two_hours_us = 2i64 * 3600 * 1_000_000;
+        storage
+            .run_blocking(move |conn| {
+                conn.execute(
+                    "UPDATE cache SET created_at = created_at - ?1 WHERE cache_key = 'k-hot'",
+                    params![two_hours_us],
+                )
+                .map_err(|e| LlmtapError::Storage(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .expect("backdate");
+
+        storage
+            .cache_put(
+                "k-hot".into(),
+                "m1".into(),
+                false,
+                "{}".into(),
+                b"v3".to_vec(),
+                10,
+                3600,
+            )
+            .await
+            .expect("post-expiry put");
+
+        let stats_post_expiry = storage.cache_stats().await.expect("stats post expiry");
+        assert_eq!(stats_post_expiry.entries, 1);
+        assert_eq!(
+            stats_post_expiry.total_hits, 0,
+            "re-inserting after TTL expiry must start fresh with hit_count = 0"
+        );
     }
 }
