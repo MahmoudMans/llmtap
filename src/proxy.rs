@@ -975,7 +975,17 @@ impl SseTeeStream {
         };
 
         self.pending_terminal = Some(terminal);
-        self.finalizing = Some(Box::pin(persist_stream_trace_and_cache(trace, meta)));
+        // Spawn persistence onto the Tokio runtime so dropping SseTeeStream while finalization is
+        // Poll::Pending (e.g. client disconnects right after `[DONE]` under SQLite contention)
+        // detaches the JoinHandle instead of cancelling trace and cache writes mid-flight.
+        self.finalizing = Some(if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let join = handle.spawn(persist_stream_trace_and_cache(trace, meta));
+            Box::pin(async move {
+                let _ = join.await;
+            })
+        } else {
+            Box::pin(persist_stream_trace_and_cache(trace, meta))
+        });
     }
 }
 
@@ -2332,6 +2342,96 @@ mod tests {
         assert!(trace.saw_done);
         assert!(trace.error_msg.is_none());
         assert_eq!(trace.assembled_text, "fast-done");
+    }
+
+    #[tokio::test]
+    async fn sse_tee_stream_drop_during_pending_finalization_still_persists_trace_and_cache() {
+        use std::task::{RawWaker, RawWakerVTable, Waker};
+
+        fn noop_waker() -> Waker {
+            unsafe fn clone(_: *const ()) -> RawWaker {
+                RawWaker::new(std::ptr::null(), &VTABLE)
+            }
+            unsafe fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+            // SAFETY: noop vtable performs no dereferences of the null data pointer.
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default();
+        cfg.cache.db_path = dir.path().join("drop_mid_finalize.db");
+        let state = Arc::new(ProxyState::new(cfg).expect("proxy state"));
+        let mut trace_rx = state.subscribe_traces();
+        let trace_id = state.next_trace_id();
+        let req_start = Instant::now();
+
+        let chunks = vec![
+            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"safe\"}}]}\n\n"),
+            Bytes::from_static(b"data: [DONE]\n\n"),
+        ];
+        let upstream = stream::iter(chunks.into_iter().map(Ok::<Bytes, reqwest::Error>));
+        let meta = StreamTraceMeta {
+            state: Arc::clone(&state),
+            trace_id: trace_id.clone(),
+            backend: "mock".to_string(),
+            model: "test-model".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            status_code: 200,
+            request_json: r#"{"model":"test-model","stream":true,"temperature":0}"#.to_string(),
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+            cache_write: Some(CacheWriteSpec {
+                cache_key: "drop-mid-finalize-key".to_string(),
+                max_entries: 16,
+                ttl_secs: 3600,
+                content_type: "text/event-stream; charset=utf-8".to_string(),
+            }),
+        };
+
+        let mut tee = SseTeeStream::new(
+            upstream,
+            SseCollector::new(req_start, 16),
+            meta,
+            Duration::from_secs(5),
+            MAX_RAW_SSE_CAPTURE_BYTES,
+        );
+
+        // Drain the two SSE chunks so the next poll observes upstream EOF and enters `finalizing`.
+        assert!(tee.next().await.expect("chunk 1").is_ok());
+        assert!(tee.next().await.expect("chunk 2").is_ok());
+
+        // Poll once at EOF (enters `begin_finalize` and returns Poll::Pending while SQLite runs),
+        // then IMMEDIATELY drop `tee` simulating a client disconnect mid-finalization.
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let _ = Pin::new(&mut tee).poll_next(&mut cx);
+        drop(tee);
+
+        let committed = tokio::time::timeout(Duration::from_secs(2), trace_rx.recv())
+            .await
+            .expect("detached finalization must still broadcast trace")
+            .expect("trace ok");
+        assert_eq!(committed.id, trace_id);
+        assert_eq!(committed.assembled_text, "safe");
+        assert!(committed.saw_done);
+        assert!(committed.error_msg.is_none());
+
+        let stored = state
+            .storage()
+            .get_trace(&trace_id)
+            .await
+            .expect("db get")
+            .expect("trace persisted in SQLite");
+        assert_eq!(stored.assembled_text, "safe");
+
+        let cached = state
+            .storage()
+            .cache_get("drop-mid-finalize-key", 3600)
+            .await
+            .expect("cache get")
+            .expect("cache entry persisted in SQLite");
+        assert!(cached.is_stream);
     }
 
     #[test]

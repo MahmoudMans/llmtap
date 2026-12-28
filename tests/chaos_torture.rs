@@ -13,8 +13,8 @@ use bytes::Bytes;
 use futures_util::stream;
 use llmtap::config::ServerConfig;
 use llmtap::{
-    spawn_proxy_server_with_state, BackendConfig, CacheConfig, CacheMode, Config, RouteConfig,
-    RouteTarget, Storage, StoredTrace, TraceQuery,
+    spawn_mock_server, spawn_proxy_server_with_state, BackendConfig, CacheConfig, CacheMode,
+    Config, MockServerConfig, RouteConfig, RouteTarget, Storage, StoredTrace, TraceQuery,
 };
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -466,4 +466,149 @@ async fn concurrency_high_load_wal_stampede_zero_busy_zero_drops_accurate_hits()
     proxy.shutdown().await.expect("proxy shutdown");
     let _ = up_tx.send(());
     let _ = up_handle.await;
+}
+
+#[tokio::test]
+async fn concurrency_streaming_client_drop_after_done_under_db_contention_never_drops_traces() {
+    // Reproduces client closing TCP right upon receiving `data: [DONE]\n\n` while upstream ALSO
+    // closes EOF immediately AND concurrent writers contend for SQLite (forcing SseTeeStream's
+    // `finalizing` future to return Poll::Pending when Hyper drops the response stream).
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-fast".to_string(),
+        ttft_ms: 5,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (proxy, state) = spawn_proxy_server_with_state(single_backend_config(
+        mock.base_url(),
+        dir.path().join("drop_done_contention.db"),
+        CacheMode::Deterministic,
+        256,
+        3600,
+    ))
+    .await
+    .expect("proxy starts");
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", proxy.base_url());
+
+    let mut tasks = Vec::new();
+    for i in 0..24usize {
+        let client = client.clone();
+        let url = url.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut resp = client
+                .post(&url)
+                .json(&json!({
+                    "model": "fast",
+                    "stream": true,
+                    "temperature": 0.0,
+                    "messages": [{"role": "user", "content": format!("drop-after-done-{i}")}]
+                }))
+                .send()
+                .await
+                .expect("stream send");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let tid = resp
+                .headers()
+                .get("x-llmtap-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .expect("trace id")
+                .to_string();
+            let mut buf = Vec::new();
+            while let Some(chunk) = resp.chunk().await.expect("chunk") {
+                buf.extend_from_slice(&chunk);
+                if buf.windows(b"[DONE]".len()).any(|w| w == b"[DONE]") {
+                    break;
+                }
+            }
+            // Immediately drop response upon seeing [DONE] without reading final HTTP EOF chunk.
+            drop(resp);
+            tid
+        }));
+    }
+    // Concurrently hammer SQLite with non-streaming requests to maximize mutex contention during
+    // the streaming clients' finalization window.
+    for i in 0..16usize {
+        let client = client.clone();
+        let url = url.clone();
+        tasks.push(tokio::spawn(async move {
+            let resp = client
+                .post(&url)
+                .json(&json!({
+                    "model": "fast",
+                    "stream": false,
+                    "temperature": 0.0,
+                    "messages": [{"role": "user", "content": format!("bg-write-{i}")}]
+                }))
+                .send()
+                .await
+                .expect("bg send");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let tid = resp
+                .headers()
+                .get("x-llmtap-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .expect("trace id")
+                .to_string();
+            let _ = resp.bytes().await.expect("bg bytes");
+            tid
+        }));
+    }
+
+    let mut expected_ids = Vec::with_capacity(40);
+    for t in tasks {
+        expected_ids.push(t.await.expect("join"));
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let count = state
+                .storage()
+                .cache_stats()
+                .await
+                .map(|s| s.trace_count)
+                .unwrap_or(0);
+            if count >= 40 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for all 40 traces (streaming client dropped right after [DONE]!)")
+    });
+
+    let stored = state
+        .storage()
+        .list_traces(TraceQuery {
+            limit: 100,
+            model: None,
+            tools_only: false,
+        })
+        .await
+        .expect("list traces");
+    assert_eq!(stored.len(), 40);
+    let stored_ids: std::collections::HashSet<&str> =
+        stored.iter().map(|t| t.id.as_str()).collect();
+    for id in &expected_ids {
+        assert!(stored_ids.contains(id.as_str()), "missing trace {id}");
+    }
+
+    let stats = state.storage().cache_stats().await.expect("stats");
+    assert_eq!(
+        stats.entries, 40,
+        "all 40 deterministic responses (including post-[DONE] drops) must populate cache"
+    );
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
 }
