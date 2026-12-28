@@ -5,4 +5,5 @@
 llmtap.toml
 ab-report.md
 ab-results.json
+llmtap-trace-*
 *.log
