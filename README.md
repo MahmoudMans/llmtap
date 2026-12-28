@@ -43,13 +43,7 @@ No GPU or external LLM server required.
   --emit-tool-call
 ```
 
-**Terminal 2 — start `llmtap` proxy (live TUI, or pass `--headless` for JSONL logs):**
-
-```bash
-./target/release/llmtap serve --bind 127.0.0.1:8080 --config ./llmtap.example.toml
-```
-
-Or with a single minimal backend pointed at `mock-server`:
+**Terminal 2 — start `llmtap` proxy pointed at `mock-server`:**
 
 ```bash
 cat > /tmp/llmtap-mock.toml <<'EOF'
@@ -73,7 +67,8 @@ alias = "fast"
 primary = { backend = "mock", model = "mock-fast" }
 EOF
 
-./target/release/llmtap serve --headless --config /tmp/llmtap-mock.toml
+# Launch with live TUI (add --headless for structured JSONL logs)
+./target/release/llmtap serve --config /tmp/llmtap-mock.toml
 ```
 
 **Terminal 3 — send OpenAI-compatible requests:**
@@ -139,6 +134,12 @@ long_target = { backend = "ollama", model = "qwen2.5:7b" }
 ```
 
 ### Pairing with Ollama and `llama-server` (`llama.cpp`)
+
+Start the proxy with the bundled example config:
+
+```bash
+./target/release/llmtap serve --config ./llmtap.example.toml
+```
 
 - **Ollama**: Run `ollama serve` on `127.0.0.1:11434` (`health_path = "/api/tags"`). Point any OpenAI SDK client at `base_url = "http://127.0.0.1:8080/v1"`. Unknown model names pass through directly to the first configured backend.
 - **`llama-server` (`llama.cpp`)**: Run `llama-server -m ./model.gguf --port 8081` (`health_path = "/health"`). Configure it as a primary or fallback backend in `llmtap.toml`.
