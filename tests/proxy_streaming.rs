@@ -74,6 +74,7 @@ async fn streaming_tool_calls_zero_buffering_ttft_and_reassembly() {
     let req_body = json!({
         "model": "fast",
         "stream": true,
+        "temperature": 0.0,
         "messages": [
             {"role": "user", "content": "Call get_weather for Tunis in celsius."}
         ],
@@ -308,6 +309,7 @@ async fn streaming_chat_text_zero_buffering_and_usage_accounting() {
         .json(&json!({
             "model": "fast",
             "stream": true,
+            "temperature": 0.0,
             "stream_options": { "include_usage": true },
             "messages": [{"role": "user", "content": "Explain zero-buffering SSE streaming."}]
         }))
@@ -420,6 +422,7 @@ async fn streaming_legacy_completions_zero_buffering_and_metrics() {
         .json(&json!({
             "model": "fast",
             "stream": true,
+            "temperature": 0.0,
             "prompt": "Legacy prompt completion test for streaming telemetry"
         }))
         .send()
@@ -1350,6 +1353,7 @@ async fn streaming_concurrent_parallel_streams_preserve_isolation_and_zero_buffe
                 json!({
                     "model": "fast",
                     "stream": true,
+                    "temperature": 0.0,
                     "messages": [{"role": "user", "content": format!("Request {i} weather Tunis")}],
                     "tools": [{
                         "type": "function",
@@ -1369,6 +1373,7 @@ async fn streaming_concurrent_parallel_streams_preserve_isolation_and_zero_buffe
                 json!({
                     "model": "fast",
                     "stream": true,
+                    "temperature": 0.0,
                     "stream_options": { "include_usage": true },
                     "messages": [{"role": "user", "content": format!("Parallel stream #{i}")}]
                 })

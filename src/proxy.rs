@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,9 +19,9 @@ use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, Notify};
 
-use crate::config::{BackendConfig, CacheMode, Config};
+use crate::config::{BackendConfig, CacheMode, Config, MAX_BACKEND_TIMEOUT_MS};
 use crate::error::{LlmtapError, Result};
 use crate::mock_server::RunningServer;
 use crate::router::{
@@ -47,12 +47,55 @@ const MAX_RECENT_TRACES: usize = 256;
 const TRACE_BROADCAST_CAPACITY: usize = 256;
 /// Maximum raw SSE byte payload retained in memory per trace for deterministic cache replay (16 MiB).
 pub const MAX_RAW_SSE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum raw SSE byte payload kept on `recent_traces` after cache persistence (1 MiB).
+const MAX_RECENT_RAW_SSE_BYTES: usize = 1024 * 1024;
 /// Maximum inbound HTTP request body size accepted by the proxy (32 MiB for large local contexts).
 const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum time allowed to read an inbound HTTP request body.
+const INBOUND_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum response body size accepted when probing `/v1/models` or `/api/tags` (4 MiB).
+const MAX_MODELS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Grace period to await detached stream persistence tasks on shutdown.
+const PERSISTENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum grace period to wait for upstream HTTP EOF once `data: [DONE]` has been observed.
 /// Normal servers close chunked bodies immediately (<1ms, preserving HTTP keep-alive), while
 /// buggy servers that hang after `[DONE]` close cleanly without waiting the full 60s timeout.
 const POST_DONE_EOF_GRACE: Duration = Duration::from_millis(250);
+
+fn clamped_backend_timeout(timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms.clamp(1, MAX_BACKEND_TIMEOUT_MS))
+}
+
+fn checked_std_deadline(start: Instant, timeout: Duration) -> Instant {
+    start.checked_add(timeout).unwrap_or_else(|| {
+        start
+            .checked_add(Duration::from_millis(MAX_BACKEND_TIMEOUT_MS))
+            .unwrap_or(start)
+    })
+}
+
+fn checked_tokio_deadline(now: tokio::time::Instant, timeout: Duration) -> tokio::time::Instant {
+    now.checked_add(timeout).unwrap_or_else(|| {
+        now.checked_add(Duration::from_millis(MAX_BACKEND_TIMEOUT_MS))
+            .unwrap_or(now)
+    })
+}
+
+fn sanitize_replay_endpoint(endpoint: &str) -> &str {
+    let valid = endpoint.starts_with("/v1/")
+        && !endpoint.starts_with("//")
+        && !endpoint.contains(['?', '#', '\\'])
+        && !endpoint
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        && !endpoint.split('/').any(|seg| seg == "..")
+        && !endpoint.to_ascii_lowercase().contains("%2e");
+    if valid {
+        endpoint
+    } else {
+        "/v1/chat/completions"
+    }
+}
 
 /// Complete telemetry & payload summary captured for every proxied LLM request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,8 +228,10 @@ pub struct ProxyState {
     cache_mode: AtomicU8,
     runtime_cache_hits: AtomicU64,
     runtime_cache_misses: AtomicU64,
-    recent_traces: RwLock<VecDeque<CompletedTrace>>,
+    recent_traces: RwLock<VecDeque<Arc<CompletedTrace>>>,
     trace_tx: broadcast::Sender<CompletedTrace>,
+    pending_persistence: AtomicUsize,
+    persistence_notify: Notify,
 }
 
 impl ProxyState {
@@ -194,6 +239,8 @@ impl ProxyState {
         let initial_mode = config.cache.mode.to_u8();
         let client = reqwest::Client::builder()
             .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let router = Arc::new(SmartRouter::new(
@@ -213,6 +260,8 @@ impl ProxyState {
             runtime_cache_misses: AtomicU64::new(0),
             recent_traces: RwLock::new(VecDeque::with_capacity(MAX_RECENT_TRACES)),
             trace_tx,
+            pending_persistence: AtomicUsize::new(0),
+            persistence_notify: Notify::new(),
         }
     }
 
@@ -282,6 +331,15 @@ impl ProxyState {
             .recent_traces
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.iter().map(|t| (**t).clone()).collect()
+    }
+
+    /// Returns a snapshot of Arc-wrapped recent completed traces (oldest to newest).
+    pub fn recent_traces_arc(&self) -> Vec<Arc<CompletedTrace>> {
+        let guard = self
+            .recent_traces
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.iter().cloned().collect()
     }
 
@@ -291,7 +349,27 @@ impl ProxyState {
             .recent_traces
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.iter().rev().find(|t| t.id == trace_id).cloned()
+        guard
+            .iter()
+            .rev()
+            .find(|t| t.id == trace_id)
+            .map(|t| (**t).clone())
+    }
+
+    /// Waits up to `timeout` for detached stream trace/cache persistence tasks to finish.
+    pub async fn drain_pending_persistence(&self, timeout: Duration) {
+        let deadline = checked_tokio_deadline(tokio::time::Instant::now(), timeout);
+        loop {
+            let notified = self.persistence_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.pending_persistence.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
     }
 
     pub fn record_trace(&self, trace: CompletedTrace) {
@@ -315,6 +393,14 @@ impl ProxyState {
             "trace completed"
         );
 
+        let broadcast_trace = if self.trace_tx.receiver_count() > 0 {
+            let mut copy = trace.clone();
+            copy.raw_sse_chunks = Vec::new();
+            Some(copy)
+        } else {
+            None
+        };
+
         {
             let mut guard = self
                 .recent_traces
@@ -323,10 +409,12 @@ impl ProxyState {
             if guard.len() >= MAX_RECENT_TRACES {
                 guard.pop_front();
             }
-            guard.push_back(trace.clone());
+            guard.push_back(Arc::new(trace));
         }
 
-        let _ = self.trace_tx.send(trace);
+        if let Some(bt) = broadcast_trace {
+            let _ = self.trace_tx.send(bt);
+        }
     }
 
     fn find_backend(&self, name: &str) -> Option<&BackendConfig> {
@@ -417,17 +505,7 @@ impl ProxyState {
             obj.insert("model".to_string(), Value::String(resolved_model.clone()));
         }
 
-        let endpoint = if trace.endpoint.starts_with('/')
-            && !trace.endpoint.starts_with("//")
-            && !trace
-                .endpoint
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-        {
-            trace.endpoint.as_str()
-        } else {
-            "/v1/chat/completions"
-        };
+        let endpoint = sanitize_replay_endpoint(&trace.endpoint);
         let allow_stream = endpoint != "/v1/embeddings";
         let wants_stream = allow_stream
             && payload
@@ -447,7 +525,7 @@ impl ProxyState {
 
         let new_trace_id = self.next_trace_id();
         let req_start = Instant::now();
-        let timeout = Duration::from_millis(backend.timeout_ms.max(1));
+        let timeout = clamped_backend_timeout(backend.timeout_ms);
         let url = join_url(&backend.base_url, endpoint);
 
         let send_result =
@@ -646,7 +724,7 @@ impl ProxyState {
             let mut resp_bytes = Vec::new();
             let mut body_stream = upstream_resp.bytes_stream();
             let mut body_err: Option<(u16, LlmtapError)> = None;
-            let deadline = req_start + timeout;
+            let deadline = checked_std_deadline(req_start, timeout);
 
             loop {
                 let remaining = deadline
@@ -807,8 +885,10 @@ pub async fn spawn_proxy_server_with_options(
         .spawn_health_prober(health_interval, probe_rx);
 
     let (tx, rx) = oneshot::channel::<()>();
+    let server_state = Arc::clone(&state);
     let handle = tokio::spawn(async move {
         let res = axum::serve(listener, router)
+            .tcp_nodelay(true)
             .with_graceful_shutdown(async move {
                 let _ = rx.await;
             })
@@ -816,6 +896,9 @@ pub async fn spawn_proxy_server_with_options(
             .map_err(|err| LlmtapError::Internal(format!("proxy server error: {err}")));
         let _ = probe_tx.send(true);
         let _ = prober_handle.await;
+        server_state
+            .drain_pending_persistence(PERSISTENCE_DRAIN_TIMEOUT)
+            .await;
         res
     });
 
@@ -845,12 +928,19 @@ pub async fn run_proxy_server(config: Config, headless: bool) -> Result<()> {
             headless = true,
             "llmtap proxy listening"
         );
-        tokio::signal::ctrl_c().await?;
+        let ctrl_c_result = tokio::signal::ctrl_c().await.map_err(LlmtapError::Io);
         tracing::info!("llmtap proxy shutting down");
-        server.shutdown().await
-    } else {
-        let tui_result = crate::tui::run_tui(state, bind_addr).await;
         let shutdown_result = server.shutdown().await;
+        state
+            .drain_pending_persistence(PERSISTENCE_DRAIN_TIMEOUT)
+            .await;
+        ctrl_c_result.and(shutdown_result)
+    } else {
+        let tui_result = crate::tui::run_tui(Arc::clone(&state), bind_addr).await;
+        let shutdown_result = server.shutdown().await;
+        state
+            .drain_pending_persistence(PERSISTENCE_DRAIN_TIMEOUT)
+            .await;
         tui_result.and(shutdown_result)
     }
 }
@@ -875,6 +965,30 @@ struct StreamTraceMeta {
     cache_write: Option<CacheWriteSpec>,
 }
 
+struct PersistenceGuard {
+    state: Arc<ProxyState>,
+}
+
+impl PersistenceGuard {
+    fn new(state: Arc<ProxyState>) -> Self {
+        state.pending_persistence.fetch_add(1, Ordering::AcqRel);
+        Self { state }
+    }
+}
+
+impl Drop for PersistenceGuard {
+    fn drop(&mut self) {
+        if self
+            .state
+            .pending_persistence
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.state.persistence_notify.notify_waiters();
+        }
+    }
+}
+
 /// Zero-buffering SSE stream tee that yields every upstream `Bytes` chunk immediately downstream
 /// while feeding a zero-copy reference into [`SseCollector`] and collecting raw chunks for
 /// trace/cache completion on `[DONE]`/EOF (or partial completion on drop/error/idle timeout).
@@ -887,6 +1001,7 @@ struct SseTeeStream {
     raw_chunks: Vec<Bytes>,
     raw_bytes_captured: usize,
     max_raw_capture_bytes: usize,
+    capture_raw_chunks: bool,
     raw_chunks_truncated: bool,
     meta: Option<StreamTraceMeta>,
     finalizing: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -905,15 +1020,22 @@ impl SseTeeStream {
     where
         S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send + 'static,
     {
+        let idle_timeout = idle_timeout.clamp(
+            Duration::from_millis(1),
+            Duration::from_millis(MAX_BACKEND_TIMEOUT_MS),
+        );
+        let initial_deadline = checked_tokio_deadline(tokio::time::Instant::now(), idle_timeout);
+        let capture_raw_chunks = meta.cache_write.is_some() && max_raw_capture_bytes > 0;
         Self {
             upstream: Box::pin(upstream),
             idle_timeout,
-            idle_sleep: Box::pin(tokio::time::sleep(idle_timeout)),
+            idle_sleep: Box::pin(tokio::time::sleep_until(initial_deadline)),
             done_deadline_armed: false,
             collector: Some(collector),
             raw_chunks: Vec::new(),
             raw_bytes_captured: 0,
             max_raw_capture_bytes,
+            capture_raw_chunks,
             raw_chunks_truncated: false,
             meta: Some(meta),
             finalizing: None,
@@ -1004,17 +1126,22 @@ impl SseTeeStream {
         // Poll::Pending (e.g. client disconnects right after `[DONE]` under SQLite contention)
         // detaches the JoinHandle instead of cancelling trace and cache writes mid-flight.
         self.finalizing = Some(if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let join = handle.spawn(persist_stream_trace_and_cache(trace, meta));
+            let guard = PersistenceGuard::new(Arc::clone(&meta.state));
+            let join = handle.spawn(persist_stream_trace_and_cache(trace, meta, Some(guard)));
             Box::pin(async move {
                 let _ = join.await;
             })
         } else {
-            Box::pin(persist_stream_trace_and_cache(trace, meta))
+            Box::pin(persist_stream_trace_and_cache(trace, meta, None))
         });
     }
 }
 
-async fn persist_stream_trace_and_cache(trace: CompletedTrace, meta: StreamTraceMeta) {
+async fn persist_stream_trace_and_cache(
+    mut trace: CompletedTrace,
+    meta: StreamTraceMeta,
+    _guard: Option<PersistenceGuard>,
+) {
     let state = Arc::clone(&meta.state);
     if let Some(cache_spec) = meta.cache_write {
         if trace.status_code == 200
@@ -1054,6 +1181,11 @@ async fn persist_stream_trace_and_cache(trace: CompletedTrace, meta: StreamTrace
                 }
             }
         }
+    }
+
+    let raw_sse_bytes: usize = trace.raw_sse_chunks.iter().map(Bytes::len).sum();
+    if raw_sse_bytes > MAX_RECENT_RAW_SSE_BYTES {
+        trace.raw_sse_chunks = Vec::new();
     }
 
     let stored = StoredTrace::from(&trace);
@@ -1118,20 +1250,21 @@ impl Stream for SseTeeStream {
                         collector.push_chunk(&chunk);
                     }
                     let saw_done = this.collector.as_ref().is_some_and(SseCollector::is_done);
+                    let now = tokio::time::Instant::now();
                     if saw_done {
                         if !this.done_deadline_armed {
                             this.done_deadline_armed = true;
                             let grace = this.idle_timeout.min(POST_DONE_EOF_GRACE);
                             this.idle_sleep
                                 .as_mut()
-                                .reset(tokio::time::Instant::now() + grace);
+                                .reset(checked_tokio_deadline(now, grace));
                         }
                     } else {
                         this.idle_sleep
                             .as_mut()
-                            .reset(tokio::time::Instant::now() + this.idle_timeout);
+                            .reset(checked_tokio_deadline(now, this.idle_timeout));
                     }
-                    if !this.raw_chunks_truncated {
+                    if this.capture_raw_chunks && !this.raw_chunks_truncated {
                         if this.raw_bytes_captured.saturating_add(chunk.len())
                             <= this.max_raw_capture_bytes
                         {
@@ -1199,7 +1332,8 @@ impl Drop for SseTeeStream {
             ) {
                 self.finished = true;
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(persist_stream_trace_and_cache(trace, meta));
+                    let guard = PersistenceGuard::new(Arc::clone(&meta.state));
+                    handle.spawn(persist_stream_trace_and_cache(trace, meta, Some(guard)));
                 } else {
                     meta.state.record_trace(trace);
                 }
@@ -1208,28 +1342,49 @@ impl Drop for SseTeeStream {
     }
 }
 
+async fn read_inbound_body(body: Body) -> std::result::Result<Bytes, LlmtapError> {
+    match tokio::time::timeout(
+        INBOUND_BODY_READ_TIMEOUT,
+        axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(err)) => Err(LlmtapError::BadRequest(format!(
+            "failed to read request body: {err}"
+        ))),
+        Err(_) => Err(LlmtapError::BadRequest(format!(
+            "request body read timed out after {}s",
+            INBOUND_BODY_READ_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
 async fn chat_completions_handler(
     State(state): State<Arc<ProxyState>>,
     req_headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> std::result::Result<Response, LlmtapError> {
-    forward_endpoint(state, "/v1/chat/completions", req_headers, body, true).await
+    let raw_body = read_inbound_body(body).await?;
+    forward_endpoint(state, "/v1/chat/completions", req_headers, raw_body, true).await
 }
 
 async fn completions_handler(
     State(state): State<Arc<ProxyState>>,
     req_headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> std::result::Result<Response, LlmtapError> {
-    forward_endpoint(state, "/v1/completions", req_headers, body, true).await
+    let raw_body = read_inbound_body(body).await?;
+    forward_endpoint(state, "/v1/completions", req_headers, raw_body, true).await
 }
 
 async fn embeddings_handler(
     State(state): State<Arc<ProxyState>>,
     req_headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> std::result::Result<Response, LlmtapError> {
-    forward_endpoint(state, "/v1/embeddings", req_headers, body, false).await
+    let raw_body = read_inbound_body(body).await?;
+    forward_endpoint(state, "/v1/embeddings", req_headers, raw_body, false).await
 }
 
 async fn forward_endpoint(
@@ -1239,8 +1394,9 @@ async fn forward_endpoint(
     raw_body: axum::body::Bytes,
     allow_stream: bool,
 ) -> std::result::Result<Response, LlmtapError> {
-    let payload: Value = serde_json::from_slice(&raw_body)
+    let mut payload: Value = serde_json::from_slice(&raw_body)
         .map_err(|err| LlmtapError::BadRequest(format!("invalid JSON body: {err}")))?;
+    drop(raw_body);
     if !payload.is_object() {
         return Err(LlmtapError::BadRequest(
             "request body must be a JSON object".to_string(),
@@ -1334,7 +1490,9 @@ async fn forward_endpoint(
                     let response_json = if entry.is_stream {
                         None
                     } else {
-                        String::from_utf8(entry.payload_blob.clone()).ok()
+                        std::str::from_utf8(&entry.payload_blob)
+                            .ok()
+                            .map(str::to_owned)
                     };
                     let tool_calls: Vec<AssembledToolCall> = meta
                         .tool_calls_json
@@ -1422,15 +1580,23 @@ async fn forward_endpoint(
 
         let is_last = idx + 1 == total_candidates;
         let url = join_url(&candidate.backend.base_url, path);
-        let timeout = Duration::from_millis(candidate.backend.timeout_ms.max(1));
+        let timeout = clamped_backend_timeout(candidate.backend.timeout_ms);
         let attempt_start = Instant::now();
 
-        let mut candidate_payload = payload.clone();
-        if let Some(obj) = candidate_payload.as_object_mut() {
-            obj.insert("model".to_string(), Value::String(candidate.model.clone()));
+        let prev_model = payload.as_object_mut().and_then(|obj| {
+            obj.insert("model".to_string(), Value::String(candidate.model.clone()))
+        });
+        let mut upstream_req = state.client.post(&url).json(&payload);
+        if let Some(obj) = payload.as_object_mut() {
+            match prev_model {
+                Some(prev) => {
+                    obj.insert("model".to_string(), prev);
+                }
+                None => {
+                    obj.remove("model");
+                }
+            }
         }
-
-        let mut upstream_req = state.client.post(&url).json(&candidate_payload);
         if let Some(auth) = req_headers.get(header::AUTHORIZATION) {
             upstream_req = upstream_req.header(header::AUTHORIZATION, auth);
         }
@@ -1607,6 +1773,8 @@ async fn forward_endpoint(
         break;
     }
 
+    drop(payload);
+
     if saw_cache_miss {
         state.runtime_cache_misses.fetch_add(1, Ordering::Relaxed);
     }
@@ -1689,7 +1857,7 @@ async fn forward_endpoint(
     let mut resp_bytes = Vec::new();
     let mut body_stream = upstream_resp.bytes_stream();
     let mut body_err: Option<(u16, LlmtapError)> = None;
-    let deadline = attempt_start + timeout;
+    let deadline = checked_std_deadline(attempt_start, timeout);
 
     loop {
         let remaining = deadline
@@ -1817,6 +1985,8 @@ async fn forward_endpoint(
     }
     let captured_response_headers = capture_response_headers(&resp_headers_map);
 
+    let resp_bytes = Bytes::from(resp_bytes);
+
     let trace = build_non_streaming_trace(NonStreamingTraceInput {
         trace_id: trace_id.clone(),
         backend: backend_name.clone(),
@@ -1897,7 +2067,9 @@ struct NonStreamingTraceInput<'a> {
 
 fn build_non_streaming_trace(input: NonStreamingTraceInput<'_>) -> CompletedTrace {
     let parsed = serde_json::from_slice::<Value>(input.resp_bytes).ok();
-    let response_json = String::from_utf8(input.resp_bytes.to_vec()).ok();
+    let response_json = std::str::from_utf8(input.resp_bytes)
+        .ok()
+        .map(str::to_owned);
 
     let assembled_text = parsed
         .as_ref()
@@ -2004,6 +2176,27 @@ fn build_non_streaming_trace(input: NonStreamingTraceInput<'_>) -> CompletedTrac
     }
 }
 
+async fn read_bounded_json(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    deadline: tokio::time::Instant,
+) -> Option<Value> {
+    let mut buf = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) | Err(_) => return None,
+        }
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
 async fn models_handler(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
     let mut seen = HashSet::new();
     let mut models = Vec::new();
@@ -2030,39 +2223,57 @@ async fn models_handler(State(state): State<Arc<ProxyState>>) -> impl IntoRespon
             if is_unhealthy {
                 return Vec::new();
             }
+            let deadline = checked_tokio_deadline(tokio::time::Instant::now(), probe_timeout);
             let models_url = join_url(&base_url, "/v1/models");
-            if let Ok(resp) = client.get(&models_url).timeout(probe_timeout).send().await {
-                if resp.status().is_success() {
-                    if let Ok(json_body) = resp.json::<Value>().await {
-                        if let Some(items) = json_body.get("data").and_then(Value::as_array) {
-                            return items.clone();
-                        }
-                    }
-                }
-            }
-            // Fallback for native Ollama servers exposing `/api/tags` without `/v1/models`.
             let tags_url = join_url(&base_url, "/api/tags");
-            if let Ok(resp) = client.get(&tags_url).timeout(probe_timeout).send().await {
-                if resp.status().is_success() {
-                    if let Ok(json_body) = resp.json::<Value>().await {
-                        if let Some(items) = json_body.get("models").and_then(Value::as_array) {
-                            return items
-                                .iter()
-                                .filter_map(|m| m.get("name").and_then(Value::as_str))
-                                .map(|name| {
-                                    json!({
-                                        "id": name,
-                                        "object": "model",
-                                        "created": created,
-                                        "owned_by": backend_name
-                                    })
-                                })
-                                .collect();
-                        }
-                    }
+
+            let openai_fut = async {
+                let resp = tokio::time::timeout_at(deadline, client.get(&models_url).send())
+                    .await
+                    .ok()?
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let json_body =
+                    read_bounded_json(resp, MAX_MODELS_RESPONSE_BYTES, deadline).await?;
+                json_body.get("data").and_then(Value::as_array).cloned()
+            };
+
+            let ollama_fut = async {
+                let resp = tokio::time::timeout_at(deadline, client.get(&tags_url).send())
+                    .await
+                    .ok()?
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let json_body =
+                    read_bounded_json(resp, MAX_MODELS_RESPONSE_BYTES, deadline).await?;
+                let items = json_body.get("models").and_then(Value::as_array)?;
+                Some(
+                    items
+                        .iter()
+                        .filter_map(|m| m.get("name").and_then(Value::as_str))
+                        .map(|name| {
+                            json!({
+                                "id": name,
+                                "object": "model",
+                                "created": created,
+                                "owned_by": backend_name.clone()
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            };
+
+            let (openai_models, ollama_models) = tokio::join!(openai_fut, ollama_fut);
+            if let Some(items) = openai_models {
+                if !items.is_empty() || ollama_models.is_none() {
+                    return items;
                 }
             }
-            Vec::new()
+            ollama_models.unwrap_or_default()
         }
     });
 
@@ -2180,7 +2391,12 @@ fn capture_request_headers(headers: &HeaderMap) -> Vec<(String, String)> {
             let key = name.as_str().to_string();
             let redacted = matches!(
                 key.as_str(),
-                "authorization" | "proxy-authorization" | "cookie" | "x-api-key"
+                "authorization"
+                    | "proxy-authorization"
+                    | "cookie"
+                    | "x-api-key"
+                    | "api-key"
+                    | "x-goog-api-key"
             );
             let val = if redacted {
                 "[REDACTED]".to_string()
@@ -2258,7 +2474,12 @@ mod tests {
             request_json: "{}".to_string(),
             request_headers: Vec::new(),
             response_headers: Vec::new(),
-            cache_write: None,
+            cache_write: Some(CacheWriteSpec {
+                cache_key: "cap-test-key".to_string(),
+                max_entries: 16,
+                ttl_secs: 3600,
+                content_type: "text/event-stream; charset=utf-8".to_string(),
+            }),
         };
 
         // Cap below total payload size so capture truncates while downstream forwarding stays verbatim.
@@ -2310,7 +2531,12 @@ mod tests {
             request_json: "{}".to_string(),
             request_headers: Vec::new(),
             response_headers: Vec::new(),
-            cache_write: None,
+            cache_write: Some(CacheWriteSpec {
+                cache_key: "cap-test-key".to_string(),
+                max_entries: 16,
+                ttl_secs: 3600,
+                content_type: "text/event-stream; charset=utf-8".to_string(),
+            }),
         };
 
         let mut tee = SseTeeStream::new(
@@ -2358,7 +2584,12 @@ mod tests {
             request_json: "{}".to_string(),
             request_headers: Vec::new(),
             response_headers: Vec::new(),
-            cache_write: None,
+            cache_write: Some(CacheWriteSpec {
+                cache_key: "cap-test-key".to_string(),
+                max_entries: 16,
+                ttl_secs: 3600,
+                content_type: "text/event-stream; charset=utf-8".to_string(),
+            }),
         };
 
         // Even with a 60s backend idle timeout, a post-[DONE] upstream hang must finish promptly.
@@ -2744,5 +2975,191 @@ mod tests {
             .response_headers
             .iter()
             .any(|(k, v)| k == "content-type" && v == "application/json"));
+    }
+
+    #[tokio::test]
+    async fn sse_tee_stream_skips_raw_capture_when_cache_write_is_none() {
+        let state = test_state();
+        let mut trace_rx = state.subscribe_traces();
+        let trace_id = state.next_trace_id();
+        let req_start = Instant::now();
+
+        let chunks = vec![
+            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"),
+            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n"),
+            Bytes::from_static(b"data: [DONE]\n\n"),
+        ];
+        let expected_all: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+        let upstream = stream::iter(chunks.into_iter().map(Ok::<Bytes, reqwest::Error>));
+
+        let meta = StreamTraceMeta {
+            state: Arc::clone(&state),
+            trace_id: trace_id.clone(),
+            backend: "mock".to_string(),
+            model: "test-model".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            status_code: 200,
+            request_json: "{}".to_string(),
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+            cache_write: None,
+        };
+
+        let mut tee = SseTeeStream::new(
+            upstream,
+            SseCollector::new(req_start, 16),
+            meta,
+            Duration::from_secs(5),
+            MAX_RAW_SSE_CAPTURE_BYTES,
+        );
+
+        let mut received = Vec::new();
+        while let Some(item) = tee.next().await {
+            let chunk = item.expect("tee yields chunk");
+            received.extend_from_slice(&chunk);
+        }
+
+        assert_eq!(received, expected_all);
+        let trace = state.find_trace(&trace_id).expect("trace committed");
+        assert!(trace.raw_sse_chunks.is_empty());
+        assert!(!trace.raw_sse_truncated);
+        assert_eq!(trace.assembled_text, "hello world");
+
+        let broadcast = tokio::time::timeout(Duration::from_secs(1), trace_rx.recv())
+            .await
+            .expect("broadcast received")
+            .expect("broadcast ok");
+        assert!(broadcast.raw_sse_chunks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn extreme_backend_timeout_ms_does_not_panic_in_deadlines_or_sse_tee() {
+        let extreme = BackendConfig {
+            name: "extreme".to_string(),
+            base_url: "http://127.0.0.1:11434".to_string(),
+            health_path: "/health".to_string(),
+            timeout_ms: u64::MAX,
+        };
+        let zero = BackendConfig {
+            name: "zero".to_string(),
+            base_url: "http://127.0.0.1:11434".to_string(),
+            health_path: "/health".to_string(),
+            timeout_ms: 0,
+        };
+
+        let max_timeout = clamped_backend_timeout(extreme.timeout_ms);
+        assert_eq!(max_timeout, Duration::from_millis(MAX_BACKEND_TIMEOUT_MS));
+        assert_eq!(
+            clamped_backend_timeout(zero.timeout_ms),
+            Duration::from_millis(1)
+        );
+
+        let now_std = Instant::now();
+        let _ = checked_std_deadline(now_std, Duration::MAX);
+        let _ = checked_std_deadline(now_std, max_timeout);
+
+        let now_tokio = tokio::time::Instant::now();
+        let _ = checked_tokio_deadline(now_tokio, Duration::MAX);
+        let _ = checked_tokio_deadline(now_tokio, max_timeout);
+
+        let state = test_state();
+        let trace_id = state.next_trace_id();
+        let chunks = vec![
+            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"safe\"}}]}\n\n"),
+            Bytes::from_static(b"data: [DONE]\n\n"),
+        ];
+        let upstream = stream::iter(chunks.into_iter().map(Ok::<Bytes, reqwest::Error>));
+        let meta = StreamTraceMeta {
+            state: Arc::clone(&state),
+            trace_id: trace_id.clone(),
+            backend: "extreme".to_string(),
+            model: "m".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            status_code: 200,
+            request_json: "{}".to_string(),
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+            cache_write: None,
+        };
+        let mut tee = SseTeeStream::new(
+            upstream,
+            SseCollector::new(now_std, 8),
+            meta,
+            Duration::from_millis(u64::MAX),
+            MAX_RAW_SSE_CAPTURE_BYTES,
+        );
+        while let Some(item) = tee.next().await {
+            assert!(item.is_ok());
+        }
+        assert!(state.find_trace(&trace_id).is_some());
+    }
+
+    #[test]
+    fn replay_endpoint_sanitization_blocks_traversal_and_query_injection() {
+        assert_eq!(
+            sanitize_replay_endpoint("/v1/chat/completions"),
+            "/v1/chat/completions"
+        );
+        assert_eq!(
+            sanitize_replay_endpoint("/v1/completions"),
+            "/v1/completions"
+        );
+        assert_eq!(sanitize_replay_endpoint("/v1/embeddings"), "/v1/embeddings");
+        assert_eq!(
+            sanitize_replay_endpoint("/../../admin"),
+            "/v1/chat/completions"
+        );
+        assert_eq!(
+            sanitize_replay_endpoint("/v1/chat/completions?override=1"),
+            "/v1/chat/completions"
+        );
+        assert_eq!(
+            sanitize_replay_endpoint("/v1/../admin"),
+            "/v1/chat/completions"
+        );
+        assert_eq!(
+            sanitize_replay_endpoint("/v1/chat/completions#frag"),
+            "/v1/chat/completions"
+        );
+        assert_eq!(
+            sanitize_replay_endpoint("/v1/chat\\completions"),
+            "/v1/chat/completions"
+        );
+        assert_eq!(
+            sanitize_replay_endpoint("//evil.local/v1/chat/completions"),
+            "/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn capture_request_headers_redacts_api_key_variants() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer secret"));
+        headers.insert("proxy-authorization", HeaderValue::from_static("Basic abc"));
+        headers.insert("cookie", HeaderValue::from_static("sid=123"));
+        headers.insert("x-api-key", HeaderValue::from_static("sk-ant-1"));
+        headers.insert("api-key", HeaderValue::from_static("azure-key"));
+        headers.insert("x-goog-api-key", HeaderValue::from_static("goog-key"));
+        headers.insert("x-request-id", HeaderValue::from_static("req-42"));
+
+        let captured = capture_request_headers(&headers);
+        for sensitive in [
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "x-api-key",
+            "api-key",
+            "x-goog-api-key",
+        ] {
+            assert!(
+                captured
+                    .iter()
+                    .any(|(k, v)| k == sensitive && v == "[REDACTED]"),
+                "expected {sensitive} to be redacted"
+            );
+        }
+        assert!(captured
+            .iter()
+            .any(|(k, v)| k == "x-request-id" && v == "req-42"));
     }
 }
