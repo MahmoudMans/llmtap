@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -110,20 +110,21 @@ impl<S: Subscriber> Layer<S> for JsonlStdoutLayer {
     }
 }
 
-fn default_env_filter() -> EnvFilter {
-    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
+fn default_env_filter(default_level: &str) -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level))
 }
 
 fn init_headless_jsonl_tracing() {
     let _ = tracing_subscriber::registry()
-        .with(default_env_filter())
+        .with(default_env_filter("info"))
         .with(JsonlStdoutLayer)
         .try_init();
 }
 
-fn init_stderr_tracing() {
+fn init_stderr_tracing(default_level: &str) {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(default_env_filter())
+        .with_env_filter(default_env_filter(default_level))
+        .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .try_init();
 }
@@ -138,7 +139,10 @@ async fn main() {
     match &cli.command {
         Commands::Serve(args) if !args.headless => {}
         Commands::Serve(_) => init_headless_jsonl_tracing(),
-        _ => init_stderr_tracing(),
+        Commands::MockServer(_) => init_stderr_tracing("info"),
+        Commands::Bench(_) | Commands::Traces(_) | Commands::Replay(_) | Commands::Cache(_) => {
+            init_stderr_tracing("warn")
+        }
     }
 
     if let Err(err) = run(cli).await {

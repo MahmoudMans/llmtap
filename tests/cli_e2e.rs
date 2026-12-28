@@ -384,9 +384,12 @@ timeout_ms = 10000
     let cfg_arg = cfg_path.to_str().expect("utf8 cfg").to_string();
     let db_arg = db_path.to_str().expect("utf8 db").to_string();
     let orig_clone = orig_id.clone();
+    let cfg_clone = cfg_arg.clone();
+    let db_clone = db_arg.clone();
 
     tokio::task::spawn_blocking(move || {
         Command::new(bin)
+            .env_remove("RUST_LOG")
             .args([
                 "replay",
                 &orig_clone,
@@ -404,7 +407,36 @@ timeout_ms = 10000
             .stdout(predicate::str::contains("Replayed Trace:"))
             .stdout(predicate::str::contains("fast / mock-fast"))
             .stdout(predicate::str::contains("Total"))
-            .stdout(predicate::str::contains("Mock response from llmtap"));
+            .stdout(predicate::str::contains("Mock response from llmtap"))
+            .stderr(predicate::str::is_empty());
+
+        // When RUST_LOG=info is explicitly set, logs appear on piped stderr WITHOUT ANSI escapes.
+        let verbose_out = Command::new(bin)
+            .env("RUST_LOG", "info")
+            .args([
+                "replay",
+                &orig_clone,
+                "--backend",
+                "fast",
+                "--model",
+                "mock-fast",
+                "--config",
+                &cfg_clone,
+                "--db-path",
+                &db_clone,
+            ])
+            .output()
+            .expect("verbose replay output");
+        assert!(verbose_out.status.success());
+        let verbose_stderr = String::from_utf8(verbose_out.stderr).expect("utf8 stderr");
+        assert!(
+            verbose_stderr.contains("trace completed"),
+            "expected RUST_LOG=info trace log on stderr, got: {verbose_stderr:?}"
+        );
+        assert!(
+            !verbose_stderr.contains('\x1b'),
+            "expected no ANSI escape codes on non-TTY stderr, got: {verbose_stderr:?}"
+        );
     })
     .await
     .expect("replay task joins");
@@ -418,7 +450,7 @@ timeout_ms = 10000
         })
         .await
         .expect("list traces");
-    assert_eq!(traces.len(), 2);
+    assert_eq!(traces.len(), 3);
     assert!(traces
         .iter()
         .any(|t| t.id == orig_id && t.backend == "slow" && t.model == "mock-slow"));
@@ -650,6 +682,7 @@ primary = {{ backend = "fast", model = "mock-fast" }}
 
     tokio::task::spawn_blocking(move || {
         Command::new(bin)
+            .env_remove("RUST_LOG")
             .args([
                 "replay",
                 &orig_clone,
