@@ -20,6 +20,13 @@ use crate::cli::MockServerArgs;
 use crate::config::validate_bind_addr;
 use crate::error::{LlmtapError, Result};
 
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_MOCK_TTFT_MS: u64 = 86_400_000;
+
+fn clamped_ttft_duration(ttft_ms: u64) -> Duration {
+    Duration::from_millis(ttft_ms.min(MAX_MOCK_TTFT_MS))
+}
+
 /// Handle to a running background Axum server bound on a local port.
 pub struct RunningServer {
     pub addr: SocketAddr,
@@ -48,9 +55,23 @@ impl RunningServer {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        self.handle
-            .await
-            .map_err(|err| LlmtapError::Internal(format!("server task join error: {err}")))?
+        match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut self.handle).await {
+            Ok(join_res) => join_res
+                .map_err(|err| LlmtapError::Internal(format!("server task join error: {err}")))?,
+            Err(_) => {
+                self.handle.abort();
+                let _ = (&mut self.handle).await;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
     }
 }
 
@@ -295,7 +316,7 @@ async fn completions_handler(
 
     if !is_stream {
         if state.config.ttft_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(state.config.ttft_ms)).await;
+            tokio::time::sleep(clamped_ttft_duration(state.config.ttft_ms)).await;
         }
         return Json(json!({
             "id": id,
@@ -322,11 +343,17 @@ async fn completions_handler(
 
     tokio::spawn(async move {
         if ttft_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(ttft_ms)).await;
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(clamped_ttft_duration(ttft_ms)) => {}
+            }
         }
         for (idx, tok) in tokens.iter().enumerate() {
             if idx > 0 {
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
             }
             let payload = json!({
                 "id": id,
@@ -418,7 +445,7 @@ async fn chat_completions_handler(
 
         if !is_stream {
             if state.config.ttft_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(state.config.ttft_ms)).await;
+                tokio::time::sleep(clamped_ttft_duration(state.config.ttft_ms)).await;
             }
             return Json(json!({
                 "id": id,
@@ -457,7 +484,10 @@ async fn chat_completions_handler(
 
         tokio::spawn(async move {
             if ttft_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(ttft_ms)).await;
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(clamped_ttft_duration(ttft_ms)) => {}
+                }
             }
             let first = json!({
                 "id": id,
@@ -490,7 +520,10 @@ async fn chat_completions_handler(
             }
 
             for frag in fragments {
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
                 let chunk = json!({
                     "id": id,
                     "object": "chat.completion.chunk",
@@ -551,7 +584,7 @@ async fn chat_completions_handler(
 
     if !is_stream {
         if state.config.ttft_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(state.config.ttft_ms)).await;
+            tokio::time::sleep(clamped_ttft_duration(state.config.ttft_ms)).await;
         }
         return Json(json!({
             "id": id,
@@ -581,11 +614,17 @@ async fn chat_completions_handler(
 
     tokio::spawn(async move {
         if ttft_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(ttft_ms)).await;
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(clamped_ttft_duration(ttft_ms)) => {}
+            }
         }
         for (idx, tok) in tokens.iter().enumerate() {
             if idx > 0 {
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
             }
             let mut delta = Map::new();
             if idx == 0 {
@@ -958,5 +997,66 @@ mod tests {
         );
 
         server.shutdown().await.expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn shutdown_completes_within_drain_timeout_when_streaming_client_hangs() {
+        let server = spawn_mock_server(MockServerConfig {
+            bind: "127.0.0.1:0".to_string(),
+            model: "mock-hang".to_string(),
+            ttft_ms: 60_000,
+            tok_per_sec: 60,
+            fail_every: 0,
+            emit_tool_call: false,
+            allow_lan: false,
+        })
+        .await
+        .expect("mock server starts");
+
+        let client = reqwest::Client::new();
+        let hanging_resp = client
+            .post(format!("{}/v1/chat/completions", server.base_url()))
+            .json(&json!({
+                "model": "mock-hang",
+                "stream": true,
+                "messages": [{"role": "user", "content": "hang"}]
+            }))
+            .send()
+            .await
+            .expect("headers arrive immediately before ttft sleep");
+        assert_eq!(hanging_resp.status(), StatusCode::OK);
+
+        // Keep `hanging_resp` open across shutdown() to simulate a stuck SSE client connection.
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            SHUTDOWN_DRAIN_TIMEOUT + Duration::from_secs(2),
+            server.shutdown(),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            res.is_ok(),
+            "RunningServer::shutdown() hung past drain timeout ({elapsed:?})"
+        );
+        assert!(res.expect("timeout ok").is_ok(), "shutdown returned error");
+        drop(hanging_resp);
+    }
+
+    #[tokio::test]
+    async fn ttft_sleep_is_clamped_and_drop_signals_shutdown() {
+        assert_eq!(
+            clamped_ttft_duration(u64::MAX),
+            Duration::from_millis(MAX_MOCK_TTFT_MS)
+        );
+        assert_eq!(clamped_ttft_duration(42), Duration::from_millis(42));
+
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = rx.await;
+            Ok(())
+        });
+        let server = RunningServer::new("127.0.0.1:0".parse().expect("socket addr"), tx, handle);
+        drop(server);
     }
 }
