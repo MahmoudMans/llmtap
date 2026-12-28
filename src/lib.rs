@@ -16,6 +16,7 @@ pub use bench::{
     validate_tool_call, write_reports, BenchPrompt, BenchReport, BenchRunResult, BenchTarget,
     PromptComparison, PromptTargetResult, TargetSummary,
 };
+pub use cli::{format_trace_detail, format_traces_table};
 pub use config::{BackendConfig, CacheConfig, CacheMode, Config, RouteConfig, RouteTarget};
 pub use error::{LlmtapError, Result};
 pub use metrics::{

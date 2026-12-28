@@ -3,11 +3,11 @@ use std::path::PathBuf;
 
 use chrono::Utc;
 use clap::Parser;
-use llmtap::cli::{CacheCommand, Cli, Commands};
+use llmtap::cli::{CacheCommand, Cli, Commands, TracesCommand};
 use llmtap::config::DEFAULT_DB_PATH;
 use llmtap::{
-    install_terminal_panic_hook, restore_terminal, run_bench, run_mock_server, run_proxy_server,
-    Config, LlmtapError, Result, Storage,
+    format_trace_detail, format_traces_table, install_terminal_panic_hook, restore_terminal,
+    run_bench, run_mock_server, run_proxy_server, Config, LlmtapError, Result, Storage, TraceQuery,
 };
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
@@ -164,9 +164,43 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Commands::MockServer(args) => run_mock_server(args.into()).await,
         Commands::Bench(args) => run_bench(args).await.map(|_| ()),
-        Commands::Traces(_) => Err(LlmtapError::NotImplemented(
-            "llmtap traces is scheduled for Milestone 7".to_string(),
-        )),
+        Commands::Traces(traces_args) => match traces_args.command {
+            TracesCommand::List {
+                limit,
+                model,
+                tools_only,
+                json,
+                db_path,
+            } => {
+                let path = resolve_db_path(db_path);
+                let storage = Storage::open(&path).await?;
+                let traces = storage
+                    .list_traces(TraceQuery {
+                        limit,
+                        model,
+                        tools_only,
+                    })
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&traces)?);
+                } else {
+                    print!("{}", format_traces_table(&traces));
+                }
+                Ok(())
+            }
+            TracesCommand::Show { trace_id, db_path } => {
+                let path = resolve_db_path(db_path);
+                let storage = Storage::open(&path).await?;
+                let trace = storage.get_trace(&trace_id).await?.ok_or_else(|| {
+                    LlmtapError::NotFound(format!("trace '{trace_id}' not found"))
+                })?;
+                print!("{}", format_trace_detail(&trace));
+                Ok(())
+            }
+            TracesCommand::Export { .. } => Err(LlmtapError::NotImplemented(
+                "llmtap traces export is being wired next".to_string(),
+            )),
+        },
         Commands::Replay(_) => Err(LlmtapError::NotImplemented(
             "llmtap replay is scheduled for Milestone 7".to_string(),
         )),

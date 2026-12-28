@@ -1,8 +1,12 @@
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::Value;
 
 use crate::config::CacheMode;
+use crate::sse::AssembledToolCall;
+use crate::storage::StoredTrace;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -158,6 +162,142 @@ pub enum CacheCommand {
         #[arg(long)]
         db_path: Option<PathBuf>,
     },
+}
+
+fn fmt_opt_latency(ms: Option<f64>) -> String {
+    ms.map(|v| format!("{v:.1}ms"))
+        .unwrap_or_else(|| "--".to_string())
+}
+
+fn fmt_opt_speed(tps: Option<f64>) -> String {
+    tps.map(|v| format!("{v:.1}"))
+        .unwrap_or_else(|| "--".to_string())
+}
+
+fn pretty_json_or_raw(raw: &str) -> String {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .unwrap_or_else(|| raw.to_string())
+}
+
+/// Formats stored traces into a clean aligned terminal table for `llmtap traces list`.
+pub fn format_traces_table(traces: &[StoredTrace]) -> String {
+    if traces.is_empty() {
+        return "No traces found.\n".to_string();
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<18} {:<20} {:<10} {:<16} {:>6} {:<5} {:>9} {:>9} {:>7} {:<5} Endpoint",
+        "ID", "Timestamp", "Backend", "Model", "Status", "Cache", "TTFT", "Total", "Tok/s", "Tools"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(130));
+
+    for trace in traces {
+        let ts_short: String = trace.ts.chars().take(19).collect();
+        let cache = if trace.cache_hit { "HIT" } else { "MISS" };
+        let tools = if trace.has_tool_calls { "yes" } else { "-" };
+        let _ = writeln!(
+            out,
+            "{:<18} {:<20} {:<10} {:<16} {:>6} {:<5} {:>9} {:>9} {:>7} {:<5} {}",
+            trace.id,
+            ts_short,
+            trace.backend,
+            trace.model,
+            trace.status_code,
+            cache,
+            fmt_opt_latency(trace.ttft_ms),
+            fmt_opt_latency(Some(trace.total_ms)),
+            fmt_opt_speed(trace.tok_per_sec),
+            tools,
+            trace.endpoint
+        );
+    }
+
+    out
+}
+
+/// Formats a single stored trace with full metadata, JSON payloads, assembled text, and tool calls
+/// for `llmtap traces show`.
+pub fn format_trace_detail(trace: &StoredTrace) -> String {
+    let mut out = String::new();
+    let cache = if trace.cache_hit { "HIT" } else { "MISS" };
+    let est = if trace.usage_estimated { " (est)" } else { "" };
+
+    let _ = writeln!(out, "Trace ID:    {}", trace.id);
+    let _ = writeln!(out, "Timestamp:   {}", trace.ts);
+    let _ = writeln!(out, "Endpoint:    {}", trace.endpoint);
+    let _ = writeln!(out, "Backend:     {}", trace.backend);
+    let _ = writeln!(out, "Model:       {}", trace.model);
+    let _ = writeln!(out, "Status:      {}", trace.status_code);
+    let _ = writeln!(out, "Stream:      {}", trace.stream);
+    let _ = writeln!(out, "Cache:       {cache}");
+    let _ = writeln!(out, "TTFT:        {}", fmt_opt_latency(trace.ttft_ms));
+    let _ = writeln!(
+        out,
+        "Total:       {}",
+        fmt_opt_latency(Some(trace.total_ms))
+    );
+    let _ = writeln!(
+        out,
+        "ITL p50/p95: {} / {}",
+        fmt_opt_latency(trace.itl_p50_ms),
+        fmt_opt_latency(trace.itl_p95_ms)
+    );
+    let _ = writeln!(
+        out,
+        "Tokens:      {} prompt / {} completion{est}",
+        trace.prompt_tokens, trace.completion_tokens
+    );
+    let _ = writeln!(
+        out,
+        "Throughput:  {} tok/s",
+        fmt_opt_speed(trace.tok_per_sec)
+    );
+    if let Some(ref err_msg) = trace.error_msg {
+        let _ = writeln!(out, "Error:       {err_msg}");
+    }
+
+    let _ = writeln!(out, "\n--- Request JSON ---");
+    let _ = writeln!(out, "{}", pretty_json_or_raw(&trace.request_json));
+
+    if !trace.assembled_text.is_empty() {
+        let _ = writeln!(out, "\n--- Assembled Output ---");
+        let _ = writeln!(out, "{}", trace.assembled_text);
+    }
+
+    if let Some(ref tc_json) = trace.tool_calls_json {
+        let _ = writeln!(out, "\n--- Tool Calls ---");
+        match serde_json::from_str::<Vec<AssembledToolCall>>(tc_json) {
+            Ok(calls) if !calls.is_empty() => {
+                for tc in calls {
+                    let validity = if tc.arguments_valid_json {
+                        "valid JSON"
+                    } else {
+                        "INVALID JSON"
+                    };
+                    let _ = writeln!(
+                        out,
+                        "#{} {} ({}) [{validity}]",
+                        tc.index, tc.function.name, tc.id
+                    );
+                    let _ = writeln!(out, "{}", tc.pretty_arguments());
+                }
+            }
+            _ => {
+                let _ = writeln!(out, "{}", pretty_json_or_raw(tc_json));
+            }
+        }
+    }
+
+    if let Some(ref resp_json) = trace.response_json {
+        let _ = writeln!(out, "\n--- Response JSON ---");
+        let _ = writeln!(out, "{}", pretty_json_or_raw(resp_json));
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -342,5 +482,59 @@ mod tests {
                 }
             })
         ));
+    }
+
+    #[test]
+    fn formats_traces_table_and_detail_cleanly() {
+        assert_eq!(format_traces_table(&[]), "No traces found.\n");
+
+        let tc = AssembledToolCall::from_parts(
+            0,
+            "call_1".to_string(),
+            "function".to_string(),
+            "get_weather".to_string(),
+            r#"{"city":"Tunis"}"#.to_string(),
+        );
+        let trace = StoredTrace {
+            id: "abc-0001".to_string(),
+            ts: "2026-12-28T01:02:03.456Z".to_string(),
+            backend: "mock".to_string(),
+            model: "mock-fast".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            stream: true,
+            cache_hit: false,
+            status_code: 200,
+            ttft_ms: Some(45.2),
+            total_ms: 150.7,
+            itl_p50_ms: Some(20.0),
+            itl_p95_ms: Some(25.0),
+            prompt_tokens: 10,
+            completion_tokens: 15,
+            usage_estimated: true,
+            tok_per_sec: Some(60.5),
+            has_tool_calls: true,
+            request_json: r#"{"model":"fast","messages":[{"role":"user","content":"weather"}]}"#
+                .to_string(),
+            response_json: None,
+            assembled_text: String::new(),
+            tool_calls_json: Some(serde_json::to_string(&vec![tc]).expect("tc json")),
+            error_msg: Some("sample warning".to_string()),
+        };
+
+        let table = format_traces_table(std::slice::from_ref(&trace));
+        assert!(table.contains("abc-0001"));
+        assert!(table.contains("mock-fast"));
+        assert!(table.contains("MISS"));
+        assert!(table.contains("yes"));
+        assert!(table.contains("45.2ms"));
+        assert!(table.contains("60.5"));
+
+        let detail = format_trace_detail(&trace);
+        assert!(detail.contains("Trace ID:    abc-0001"));
+        assert!(detail.contains("Error:       sample warning"));
+        assert!(detail.contains("--- Request JSON ---"));
+        assert!(detail.contains("--- Tool Calls ---"));
+        assert!(detail.contains("#0 get_weather (call_1) [valid JSON]"));
+        assert!(detail.contains("Tunis"));
     }
 }
