@@ -479,6 +479,7 @@ async fn run_single_iteration(
         )
     } else {
         let mut collector = SseCollector::new(req_start, prompt_bytes);
+        let mut timed_out = false;
         loop {
             let wait = if collector.is_done() {
                 BENCH_POST_DONE_EOF_GRACE
@@ -501,19 +502,20 @@ async fn run_single_iteration(
                     );
                 }
                 Err(_) => {
-                    if collector.is_done() {
-                        break;
-                    }
-                    return failed_run(
-                        run_index,
-                        req_start.elapsed().as_secs_f64() * 1000.0,
-                        prompt,
-                        "stream chunk timeout".to_string(),
-                    );
+                    timed_out = true;
+                    break;
                 }
             }
         }
         let summary = collector.finish();
+        if timed_out && !summary.saw_done {
+            return failed_run(
+                run_index,
+                summary.total_ms,
+                prompt,
+                "stream chunk timeout".to_string(),
+            );
+        }
         (
             summary.ttft_ms,
             summary.total_ms,

@@ -103,7 +103,7 @@ impl From<StoredTrace> for CompletedTrace {
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
 
-        let is_ok_stream = trace.stream && trace.status_code < 400;
+        let is_ok_stream = trace.stream && trace.status_code < 400 && trace.response_json.is_none();
         let mut response_headers = vec![
             (
                 header::CONTENT_TYPE.as_str().to_string(),
@@ -568,6 +568,7 @@ impl ProxyState {
             let mut collector = SseCollector::new(req_start, prompt_bytes);
             let mut stream = upstream_resp.bytes_stream();
             let mut stream_err: Option<String> = None;
+            let mut timed_out = false;
 
             loop {
                 let wait = if collector.is_done() {
@@ -588,19 +589,20 @@ impl ProxyState {
                     }
                     Ok(None) => break,
                     Err(_) => {
-                        if !collector.is_done() {
-                            self.router.mark_unhealthy(&backend.name);
-                            stream_err = Some(format!(
-                                "replay stream idle timeout after {}ms",
-                                timeout.as_millis()
-                            ));
-                        }
+                        timed_out = true;
                         break;
                     }
                 }
             }
 
             let summary = collector.finish();
+            if timed_out && !summary.saw_done {
+                self.router.mark_unhealthy(&backend.name);
+                stream_err = Some(format!(
+                    "replay stream idle timeout after {}ms",
+                    timeout.as_millis()
+                ));
+            }
             let response_headers = vec![
                 (header::CONTENT_TYPE.as_str().to_string(), resolved_ct),
                 (HEADER_TRACE_ID.to_string(), new_trace_id.clone()),
@@ -923,6 +925,7 @@ impl SseTeeStream {
     fn take_completed_trace(
         &mut self,
         error_msg: Option<String>,
+        error_if_not_done: Option<String>,
     ) -> Option<(CompletedTrace, StreamTraceMeta)> {
         let (Some(collector), Some(meta)) = (self.collector.take(), self.meta.take()) else {
             return None;
@@ -930,6 +933,11 @@ impl SseTeeStream {
         let raw_chunks = std::mem::take(&mut self.raw_chunks);
         let raw_sse_truncated = self.raw_chunks_truncated;
         let summary = collector.finish();
+        let resolved_error = error_msg.or(if summary.saw_done {
+            None
+        } else {
+            error_if_not_done
+        });
 
         let trace = CompletedTrace {
             id: meta.trace_id.clone(),
@@ -954,7 +962,7 @@ impl SseTeeStream {
             assembled_text: summary.assembled_text,
             tool_calls: summary.tool_calls,
             tool_calls_json: summary.tool_calls_json,
-            error_msg,
+            error_msg: resolved_error,
             request_headers: meta.request_headers.clone(),
             response_headers: meta.response_headers.clone(),
             raw_sse_chunks: raw_chunks,
@@ -969,18 +977,29 @@ impl SseTeeStream {
     fn begin_finalize(
         &mut self,
         error_msg: Option<String>,
+        error_if_not_done: Option<String>,
+        mark_unhealthy_if_not_done: bool,
         terminal: Option<std::result::Result<Bytes, std::io::Error>>,
     ) {
         if self.finished || self.finalizing.is_some() {
             return;
         }
-        let Some((trace, meta)) = self.take_completed_trace(error_msg) else {
+        let Some((trace, meta)) = self.take_completed_trace(error_msg, error_if_not_done) else {
             self.finished = true;
             self.pending_terminal = Some(terminal);
             return;
         };
 
-        self.pending_terminal = Some(terminal);
+        let resolved_terminal = if trace.error_msg.is_none() {
+            None
+        } else {
+            if mark_unhealthy_if_not_done && !trace.saw_done {
+                meta.state.router.mark_unhealthy(&meta.backend);
+            }
+            terminal
+        };
+
+        self.pending_terminal = Some(resolved_terminal);
         // Spawn persistence onto the Tokio runtime so dropping SseTeeStream while finalization is
         // Poll::Pending (e.g. client disconnects right after `[DONE]` under SQLite contention)
         // detaches the JoinHandle instead of cancelling trace and cache writes mid-flight.
@@ -1068,22 +1087,16 @@ impl Stream for SseTeeStream {
             Poll::Pending => match this.idle_sleep.as_mut().poll(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(()) => {
-                    let saw_done = this.collector.as_ref().is_some_and(SseCollector::is_done);
-                    if saw_done {
-                        this.begin_finalize(None, None);
-                    } else {
-                        if let Some(meta) = this.meta.as_ref() {
-                            meta.state.router.mark_unhealthy(&meta.backend);
-                        }
-                        let msg = format!(
-                            "upstream stream idle timeout after {}ms",
-                            this.idle_timeout.as_millis()
-                        );
-                        this.begin_finalize(
-                            Some(msg.clone()),
-                            Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg))),
-                        );
-                    }
+                    let msg = format!(
+                        "upstream stream idle timeout after {}ms",
+                        this.idle_timeout.as_millis()
+                    );
+                    this.begin_finalize(
+                        None,
+                        Some(msg.clone()),
+                        true,
+                        Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg))),
+                    );
                     if let Some(fut) = this.finalizing.as_mut() {
                         match fut.as_mut().poll(cx) {
                             Poll::Pending => Poll::Pending,
@@ -1137,7 +1150,12 @@ impl Stream for SseTeeStream {
                     meta.state.router.mark_unhealthy(&meta.backend);
                 }
                 let msg = format!("upstream stream error: {err}");
-                this.begin_finalize(Some(msg.clone()), Some(Err(std::io::Error::other(msg))));
+                this.begin_finalize(
+                    Some(msg.clone()),
+                    None,
+                    false,
+                    Some(Err(std::io::Error::other(msg))),
+                );
                 if let Some(fut) = this.finalizing.as_mut() {
                     match fut.as_mut().poll(cx) {
                         Poll::Pending => Poll::Pending,
@@ -1153,7 +1171,7 @@ impl Stream for SseTeeStream {
                 }
             }
             Poll::Ready(None) => {
-                this.begin_finalize(None, None);
+                this.begin_finalize(None, None, false, None);
                 if let Some(fut) = this.finalizing.as_mut() {
                     match fut.as_mut().poll(cx) {
                         Poll::Pending => Poll::Pending,
@@ -1175,13 +1193,10 @@ impl Stream for SseTeeStream {
 impl Drop for SseTeeStream {
     fn drop(&mut self) {
         if !self.finished && self.finalizing.is_none() {
-            let saw_done = self.collector.as_ref().is_some_and(SseCollector::is_done);
-            let err = if saw_done {
-                None
-            } else {
-                Some("client disconnected before stream completed".to_string())
-            };
-            if let Some((trace, meta)) = self.take_completed_trace(err) {
+            if let Some((trace, meta)) = self.take_completed_trace(
+                None,
+                Some("client disconnected before stream completed".to_string()),
+            ) {
                 self.finished = true;
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(persist_stream_trace_and_cache(trace, meta));
@@ -2566,5 +2581,168 @@ mod tests {
         });
         assert!(compute_prompt_chars(&tool_msg) > 20);
         assert!(compute_prompt_bytes(&tool_msg) > 20);
+    }
+
+    #[tokio::test]
+    async fn sse_tee_stream_done_without_trailing_newline_stays_clean_on_drop_and_idle_timeout() {
+        // Case A: Client drops immediately after receiving `data: [DONE]` WITHOUT trailing newline.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default();
+        cfg.cache.db_path = dir.path().join("done_no_nl.db");
+        let state = Arc::new(ProxyState::new(cfg).expect("proxy state"));
+        state.router().mark_healthy("ollama", 5);
+        let mut trace_rx = state.subscribe_traces();
+
+        let tid_drop = state.next_trace_id();
+        let drop_upstream = stream::iter(vec![
+            Ok::<Bytes, reqwest::Error>(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"done-no-nl\"}}]}\n\n",
+            )),
+            Ok::<Bytes, reqwest::Error>(Bytes::from_static(b"data: [DONE]")),
+        ])
+        .chain(stream::pending());
+
+        let meta_drop = StreamTraceMeta {
+            state: Arc::clone(&state),
+            trace_id: tid_drop.clone(),
+            backend: "ollama".to_string(),
+            model: "test-model".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            status_code: 200,
+            request_json: r#"{"model":"test-model","stream":true,"temperature":0}"#.to_string(),
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+            cache_write: Some(CacheWriteSpec {
+                cache_key: "done-no-nl-drop-key".to_string(),
+                max_entries: 16,
+                ttl_secs: 3600,
+                content_type: "text/event-stream; charset=utf-8".to_string(),
+            }),
+        };
+
+        let mut tee_drop = SseTeeStream::new(
+            drop_upstream,
+            SseCollector::new(Instant::now(), 16),
+            meta_drop,
+            Duration::from_secs(5),
+            MAX_RAW_SSE_CAPTURE_BYTES,
+        );
+        assert!(tee_drop.next().await.expect("c1").is_ok());
+        assert!(tee_drop.next().await.expect("c2").is_ok());
+        // Client disconnects right after reading `data: [DONE]` without trailing newline.
+        drop(tee_drop);
+
+        let committed_drop = tokio::time::timeout(Duration::from_secs(2), trace_rx.recv())
+            .await
+            .expect("trace broadcast")
+            .expect("trace ok");
+        assert_eq!(committed_drop.id, tid_drop);
+        assert!(committed_drop.saw_done);
+        assert_eq!(
+            committed_drop.error_msg, None,
+            "completed stream ending with unterminated `data: [DONE]` must not record disconnect error"
+        );
+        assert!(
+            state
+                .storage()
+                .cache_get("done-no-nl-drop-key", 3600)
+                .await
+                .expect("cache get")
+                .is_some(),
+            "completed stream ending with unterminated `data: [DONE]` must still populate cache"
+        );
+
+        // Case B: Upstream hangs after sending `data: [DONE]` WITHOUT trailing newline.
+        let tid_hang = state.next_trace_id();
+        let hang_upstream = stream::iter(vec![
+            Ok::<Bytes, reqwest::Error>(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"hang-no-nl\"}}]}\n\n",
+            )),
+            Ok::<Bytes, reqwest::Error>(Bytes::from_static(b"data: [DONE]")),
+        ])
+        .chain(stream::pending());
+
+        let meta_hang = StreamTraceMeta {
+            state: Arc::clone(&state),
+            trace_id: tid_hang.clone(),
+            backend: "ollama".to_string(),
+            model: "test-model".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            status_code: 200,
+            request_json: r#"{"model":"test-model","stream":true,"temperature":0}"#.to_string(),
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+            cache_write: Some(CacheWriteSpec {
+                cache_key: "done-no-nl-hang-key".to_string(),
+                max_entries: 16,
+                ttl_secs: 3600,
+                content_type: "text/event-stream; charset=utf-8".to_string(),
+            }),
+        };
+
+        let mut tee_hang = SseTeeStream::new(
+            hang_upstream,
+            SseCollector::new(Instant::now(), 16),
+            meta_hang,
+            Duration::from_millis(50),
+            MAX_RAW_SSE_CAPTURE_BYTES,
+        );
+        while let Some(item) = tee_hang.next().await {
+            assert!(
+                item.is_ok(),
+                "post-[DONE] hang without trailing newline must close cleanly, got {item:?}"
+            );
+        }
+        assert_eq!(
+            state.router().backend_status("ollama"),
+            HealthStatus::Healthy,
+            "post-[DONE] hang without trailing newline must not falsely mark backend unhealthy"
+        );
+        let trace_hang = state.find_trace(&tid_hang).expect("hang trace");
+        assert!(trace_hang.saw_done);
+        assert_eq!(trace_hang.error_msg, None);
+        assert!(
+            state
+                .storage()
+                .cache_get("done-no-nl-hang-key", 3600)
+                .await
+                .expect("cache get")
+                .is_some(),
+            "post-[DONE] hang without trailing newline must still populate cache"
+        );
+    }
+
+    #[test]
+    fn stored_trace_to_completed_trace_respects_non_streaming_json_on_stream_request() {
+        let stored = StoredTrace {
+            id: "non-stream-on-stream-req".to_string(),
+            ts: "2026-12-28T00:00:00Z".to_string(),
+            backend: "mock".to_string(),
+            model: "m".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            stream: true,
+            cache_hit: false,
+            status_code: 200,
+            ttft_ms: Some(12.0),
+            total_ms: 12.0,
+            itl_p50_ms: None,
+            itl_p95_ms: None,
+            prompt_tokens: 4,
+            completion_tokens: 4,
+            usage_estimated: false,
+            tok_per_sec: Some(100.0),
+            has_tool_calls: false,
+            request_json: r#"{"model":"m","stream":true}"#.to_string(),
+            response_json: Some(r#"{"choices":[{"message":{"content":"json"}}]}"#.to_string()),
+            assembled_text: "json".to_string(),
+            tool_calls_json: None,
+            error_msg: None,
+        };
+        let completed = CompletedTrace::from(stored);
+        assert!(!completed.saw_done);
+        assert!(completed
+            .response_headers
+            .iter()
+            .any(|(k, v)| k == "content-type" && v == "application/json"));
     }
 }
