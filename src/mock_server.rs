@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -111,6 +111,9 @@ impl MockState {
     }
 }
 
+/// Maximum inbound HTTP request body size accepted by the mock server (32 MiB, matching proxy).
+const MAX_MOCK_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 pub fn build_mock_router(config: MockServerConfig) -> Router {
     let state = Arc::new(MockState {
         config,
@@ -124,6 +127,7 @@ pub fn build_mock_router(config: MockServerConfig) -> Router {
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/completions", post(completions_handler))
         .route("/v1/embeddings", post(embeddings_handler))
+        .layer(DefaultBodyLimit::max(MAX_MOCK_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 

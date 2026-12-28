@@ -2219,3 +2219,626 @@ async fn loopback_security_rejects_non_loopback_fast_unless_allow_lan() {
         p2.shutdown().await.expect("v6_lan shutdown");
     }
 }
+
+#[tokio::test]
+async fn mock_server_and_proxy_handle_multi_megabyte_prompt_above_default_2mib_limit() {
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-large".to_string(),
+        ttft_ms: 0,
+        tok_per_sec: 2000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (proxy, state) = spawn_proxy_server_with_state(single_backend_config(
+        mock.base_url(),
+        dir.path().join("huge_3mib.db"),
+        CacheMode::Off,
+        16,
+        3600,
+    ))
+    .await
+    .expect("proxy starts");
+
+    // 2.5 MiB prompt exceeds Axum's default 2 MiB DefaultBodyLimit while remaining well under
+    // llmtap's 32 MiB local-context limit.
+    let big_prompt = "a".repeat(2_600_000);
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .json(&json!({
+            "model": "fast",
+            "stream": false,
+            "messages": [{"role": "user", "content": big_prompt}]
+        }))
+        .send()
+        .await
+        .expect("send 2.5 MiB prompt");
+
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "proxy + mock-server must accept >2 MiB prompts without HTTP 413"
+    );
+    let tid = resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("tid")
+        .to_string();
+    let body: Value = resp.json().await.expect("valid json");
+    assert!(body
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .is_some());
+
+    let stored = state
+        .storage()
+        .get_trace(&tid)
+        .await
+        .expect("db")
+        .expect("stored");
+    assert!(stored.prompt_tokens > 600_000);
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    mock.shutdown().await.expect("mock shutdown");
+}
+
+#[tokio::test]
+async fn multiprocess_wal_contention_serve_and_parallel_cli_subprocesses_zero_busy() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    let mock = spawn_mock_server(MockServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        model: "mock-mp".to_string(),
+        ttft_ms: 5,
+        tok_per_sec: 1000,
+        fail_every: 0,
+        emit_tool_call: false,
+        allow_lan: false,
+    })
+    .await
+    .expect("mock starts");
+
+    // Reserve an ephemeral port for the child `llmtap serve --headless` process.
+    let port_probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    let proxy_port = port_probe.local_addr().expect("addr").port();
+    drop(port_probe);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("multiprocess_wal.db");
+    let config_path = dir.path().join("llmtap.toml");
+    let config_toml = format!(
+        r#"[server]
+bind = "127.0.0.1:{proxy_port}"
+
+[cache]
+mode = "deterministic"
+db_path = "{}"
+max_entries = 128
+ttl_secs = 3600
+
+[[backends]]
+name = "mock"
+base_url = "{}"
+health_path = "/health"
+timeout_ms = 5000
+
+[[routes]]
+alias = "fast"
+primary = {{ backend = "mock", model = "mock-mp" }}
+"#,
+        db_path.display(),
+        mock.base_url()
+    );
+    std::fs::write(&config_path, config_toml).expect("write config");
+
+    let bin = env!("CARGO_BIN_EXE_llmtap");
+    let mut serve_child = StdCommand::new(bin)
+        .args([
+            "serve",
+            "--config",
+            config_path.to_str().expect("cfg utf8"),
+            "--headless",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn llmtap serve");
+
+    let client = reqwest::Client::new();
+    let health_url = format!("http://127.0.0.1:{proxy_port}/healthz");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(r) = client.get(&health_url).send().await {
+                if r.status() == StatusCode::OK {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("child llmtap serve became ready");
+
+    // Seed 1 initial trace so concurrent `llmtap replay` child processes have a real trace ID.
+    let chat_url = format!("http://127.0.0.1:{proxy_port}/v1/chat/completions");
+    let seed_resp = client
+        .post(&chat_url)
+        .json(&json!({
+            "model": "fast",
+            "stream": false,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "seed-for-multiprocess-replay"}]
+        }))
+        .send()
+        .await
+        .expect("seed send");
+    assert_eq!(seed_resp.status(), StatusCode::OK);
+    let seed_trace_id = seed_resp
+        .headers()
+        .get("x-llmtap-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("seed tid")
+        .to_string();
+    let _ = seed_resp.text().await.expect("seed body");
+
+    // Blast 32 concurrent mixed HTTP streaming & non-streaming clients against `llmtap serve`
+    // while SIMULTANEOUSLY running 12 separate OS CLI processes (`traces list`, `cache stats`,
+    // `replay`) against the exact same SQLite WAL database file.
+    let mut http_tasks = Vec::new();
+    for i in 0..32usize {
+        let client = client.clone();
+        let url = chat_url.clone();
+        let is_stream = i % 2 == 0;
+        let prompt = if i < 12 {
+            if is_stream {
+                "mp-shared-stream".to_string()
+            } else {
+                "mp-shared-json".to_string()
+            }
+        } else {
+            format!("mp-unique-{i}")
+        };
+        http_tasks.push(tokio::spawn(async move {
+            let resp = client
+                .post(&url)
+                .json(&json!({
+                    "model": "fast",
+                    "stream": is_stream,
+                    "temperature": 0.0,
+                    "messages": [{"role": "user", "content": prompt}]
+                }))
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("mp client #{i} failed: {e}"));
+            assert_eq!(resp.status(), StatusCode::OK);
+            let tid = resp
+                .headers()
+                .get("x-llmtap-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .expect("tid")
+                .to_string();
+            let body = resp.text().await.expect("body");
+            if is_stream {
+                assert!(body.contains("data: [DONE]"));
+            } else {
+                let _: Value = serde_json::from_str(&body).expect("json");
+            }
+            tid
+        }));
+    }
+
+    let mut cli_tasks = Vec::new();
+    for c in 0..12usize {
+        let cfg_str = config_path.to_str().expect("cfg").to_string();
+        let seed_id = seed_trace_id.clone();
+        cli_tasks.push(tokio::task::spawn_blocking(move || {
+            let mut cmd = StdCommand::new(bin);
+            match c % 3 {
+                0 => {
+                    cmd.args(["traces", "list", "--config", &cfg_str, "--json"]);
+                }
+                1 => {
+                    cmd.args(["cache", "stats", "--config", &cfg_str]);
+                }
+                _ => {
+                    cmd.args(["replay", &seed_id, "--config", &cfg_str]);
+                }
+            }
+            let out = cmd.output().expect("spawn cli subprocess");
+            assert!(
+                out.status.success(),
+                "CLI child #{c} failed (status={:?}): stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stderr.to_lowercase().contains("database is locked")
+                    && !stderr.to_lowercase().contains("sqlite_busy"),
+                "SQLITE_BUSY detected in CLI child #{c}: {stderr}"
+            );
+        }));
+    }
+
+    let mut expected_ids = vec![seed_trace_id];
+    for t in http_tasks {
+        expected_ids.push(t.await.expect("http join"));
+    }
+    for c in cli_tasks {
+        c.await.expect("cli join");
+    }
+
+    let _ = serve_child.kill();
+    let _ = serve_child.wait();
+
+    // Verify zero dropped traces across serve (1 seed + 32 HTTP) + 4 CLI replay processes = 37 traces.
+    let verifier = Storage::open(&db_path).await.expect("open verifier");
+    let stored = verifier
+        .list_traces(TraceQuery {
+            limit: 100,
+            model: None,
+            tools_only: false,
+        })
+        .await
+        .expect("list traces");
+    assert_eq!(
+        stored.len(),
+        37,
+        "expected 1 seed + 32 HTTP + 4 CLI replay = 37 traces with zero drops, got {}",
+        stored.len()
+    );
+    let stored_ids: std::collections::HashSet<&str> =
+        stored.iter().map(|t| t.id.as_str()).collect();
+    for tid in &expected_ids {
+        assert!(stored_ids.contains(tid.as_str()), "missing trace {tid}");
+    }
+
+    mock.shutdown().await.expect("mock shutdown");
+}
+
+fn count_open_fds() -> Option<usize> {
+    for dir in ["/dev/fd", "/proc/self/fd"] {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            return Some(entries.count());
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn aborted_streaming_soak_does_not_leak_fds_and_commits_all_partial_traces() {
+    // Upstream that trickles 15 chunks over ~150ms so clients can abort mid-stream reliably.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    for i in 0..15u32 {
+                        let frame = format!(
+                            "data: {}\n\n",
+                            json!({
+                                "id": "soak",
+                                "choices": [{"index": 0, "delta": {"content": format!("tok{i} ")}}]
+                            })
+                        );
+                        if tx
+                            .send(Ok::<Bytes, std::io::Error>(Bytes::from(frame)))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                });
+                let body_stream =
+                    stream::unfold(
+                        rx,
+                        |mut r| async move { r.recv().await.map(|item| (item, r)) },
+                    );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .body(Body::from_stream(body_stream))
+                    .expect("sse")
+            }),
+        );
+    let (up_tx, up_rx) = oneshot::channel::<()>();
+    let up_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = up_rx.await;
+            })
+            .await;
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (proxy, state) = spawn_proxy_server_with_state(single_backend_config(
+        format!("http://{addr}"),
+        dir.path().join("fd_soak.db"),
+        CacheMode::Deterministic,
+        128,
+        3600,
+    ))
+    .await
+    .expect("proxy starts");
+
+    let url = format!("{}/v1/chat/completions", proxy.base_url());
+    // Warm up one complete request to stabilize connection pool & runtime FDs before baseline.
+    {
+        let warm_client = reqwest::Client::new();
+        let r = warm_client
+            .post(&url)
+            .json(&json!({"model": "fast", "stream": true, "messages": [{"role": "user", "content": "warm"}]}))
+            .send()
+            .await
+            .expect("warm");
+        let _ = r.bytes().await.expect("warm bytes");
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let baseline_fds = count_open_fds();
+
+    // Run 120 aborted streaming requests in batches of 15, dropping the client stream after 1..=3
+    // chunks without reading to EOF.
+    let mut aborted_ids = Vec::with_capacity(120);
+    for batch in 0..8usize {
+        let mut handles = Vec::new();
+        for j in 0..15usize {
+            let idx = batch * 15 + j;
+            let url = url.clone();
+            handles.push(tokio::spawn(async move {
+                let client = reqwest::Client::builder()
+                    .pool_max_idle_per_host(0)
+                    .build()
+                    .expect("client");
+                let mut resp = client
+                    .post(&url)
+                    .json(&json!({
+                        "model": "fast",
+                        "stream": true,
+                        "temperature": 0.0,
+                        "messages": [{"role": "user", "content": format!("abort-soak-{idx}")}]
+                    }))
+                    .send()
+                    .await
+                    .expect("send");
+                assert_eq!(resp.status(), StatusCode::OK);
+                let tid = resp
+                    .headers()
+                    .get("x-llmtap-trace-id")
+                    .and_then(|v| v.to_str().ok())
+                    .expect("tid")
+                    .to_string();
+                let chunks_to_read = (idx % 3) + 1;
+                for _ in 0..chunks_to_read {
+                    if resp.chunk().await.ok().flatten().is_none() {
+                        break;
+                    }
+                }
+                drop(resp);
+                drop(client);
+                tid
+            }));
+        }
+        for h in handles {
+            aborted_ids.push(h.await.expect("join"));
+        }
+    }
+
+    // Wait for all 120 detached Drop persistence tasks + 1 warm trace = 121 traces.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let count = state
+                .storage()
+                .cache_stats()
+                .await
+                .map(|s| s.trace_count)
+                .unwrap_or(0);
+            if count >= 121 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("all 120 aborted streams must commit partial traces");
+
+    // Aborted streams must NOT pollute cache (only the 1 warm request had no temperature=0, so 0).
+    let stats = state.storage().cache_stats().await.expect("stats");
+    assert_eq!(
+        stats.entries, 0,
+        "aborted streams must never populate cache"
+    );
+
+    // Allow closed sockets to tear down and verify FD count does not scale with aborted streams.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    if let (Some(before), Some(after)) = (baseline_fds, count_open_fds()) {
+        assert!(
+            after <= before + 24,
+            "potential socket/FD leak after 120 aborted streams: baseline={before}, after={after}"
+        );
+    }
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    let _ = up_tx.send(());
+    let _ = up_handle.await;
+}
+
+#[tokio::test]
+async fn upstream_http_200_binary_empty_and_html_responses_cache_and_format_cleanly() {
+    let raw_binary: Vec<u8> = vec![0x00, 0xFF, 0xFE, 0x80, 0x81, 0x0A, 0x7F, 0xDE, 0xAD];
+    let raw_binary_resp = raw_binary.clone();
+    let html_ok = "<html><body><h1>Not JSON</h1></body></html>";
+    let upstream_calls = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/v1/chat/completions",
+            post(
+                move |State(calls): State<Arc<AtomicUsize>>, Json(req): Json<Value>| {
+                    let bin = raw_binary_resp.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let kind = req
+                            .pointer("/messages/0/content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        match kind {
+                            "binary" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/octet-stream")
+                                .body(Body::from(bin))
+                                .expect("bin resp"),
+                            "empty" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/plain")
+                                .body(Body::empty())
+                                .expect("empty resp"),
+                            _ => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                                .body(Body::from(html_ok))
+                                .expect("html resp"),
+                        }
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1/embeddings",
+            post(
+                move |State(calls): State<Arc<AtomicUsize>>, Json(_): Json<Value>| {
+                    let bin = raw_binary.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/octet-stream")
+                            .body(Body::from(bin))
+                            .expect("emb bin resp")
+                    }
+                },
+            ),
+        )
+        .with_state(Arc::clone(&upstream_calls));
+
+    let (up_tx, up_rx) = oneshot::channel::<()>();
+    let up_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = up_rx.await;
+            })
+            .await;
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (proxy, state) = spawn_proxy_server_with_state(single_backend_config(
+        format!("http://{addr}"),
+        dir.path().join("binary_200.db"),
+        CacheMode::All,
+        32,
+        3600,
+    ))
+    .await
+    .expect("proxy starts");
+
+    let client = reqwest::Client::new();
+    let chat_url = format!("{}/v1/chat/completions", proxy.base_url());
+    let emb_url = format!("{}/v1/embeddings", proxy.base_url());
+    let expected_bin = vec![0x00, 0xFF, 0xFE, 0x80, 0x81, 0x0A, 0x7F, 0xDE, 0xAD];
+
+    // 1. Binary non-UTF-8 200 on /v1/chat/completions: MISS then byte-identical HIT.
+    for expected_cache in ["MISS", "HIT"] {
+        let r = client
+            .post(&chat_url)
+            .json(&json!({"model": "fast", "messages": [{"role": "user", "content": "binary"}]}))
+            .send()
+            .await
+            .expect("binary req");
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get("x-llmtap-cache").unwrap(), expected_cache);
+        let tid = r
+            .headers()
+            .get("x-llmtap-trace-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body = r.bytes().await.expect("binary bytes");
+        assert_eq!(body.as_ref(), expected_bin.as_slice());
+
+        let stored = state.storage().get_trace(&tid).await.unwrap().unwrap();
+        assert_eq!(stored.response_json, None);
+        let _ = format_trace_detail(&stored);
+    }
+
+    // 2. Empty 200 body on /v1/chat/completions: MISS then byte-identical HIT.
+    for expected_cache in ["MISS", "HIT"] {
+        let r = client
+            .post(&chat_url)
+            .json(&json!({"model": "fast", "messages": [{"role": "user", "content": "empty"}]}))
+            .send()
+            .await
+            .expect("empty req");
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get("x-llmtap-cache").unwrap(), expected_cache);
+        let body = r.bytes().await.expect("empty bytes");
+        assert!(body.is_empty());
+    }
+
+    // 3. HTML 200 body on /v1/chat/completions with stream=true AND stream=false.
+    for is_stream in [false, true] {
+        for expected_cache in ["MISS", "HIT"] {
+            let r = client
+                .post(&chat_url)
+                .json(&json!({
+                    "model": "fast",
+                    "stream": is_stream,
+                    "messages": [{"role": "user", "content": "html"}]
+                }))
+                .send()
+                .await
+                .expect("html req");
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(r.headers().get("x-llmtap-cache").unwrap(), expected_cache);
+            let body = r.text().await.expect("html text");
+            assert_eq!(body, html_ok);
+        }
+    }
+
+    // 4. Binary 200 on /v1/embeddings: MISS then byte-identical HIT.
+    for expected_cache in ["MISS", "HIT"] {
+        let r = client
+            .post(&emb_url)
+            .json(&json!({"model": "fast", "input": "hello binary embed"}))
+            .send()
+            .await
+            .expect("emb bin req");
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get("x-llmtap-cache").unwrap(), expected_cache);
+        let body = r.bytes().await.expect("emb bin bytes");
+        assert_eq!(body.as_ref(), expected_bin.as_slice());
+    }
+
+    // 5 total misses across binary chat, empty chat, html non-stream, html stream, binary embed.
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 5);
+
+    proxy.shutdown().await.expect("proxy shutdown");
+    let _ = up_tx.send(());
+    let _ = up_handle.await;
+}
